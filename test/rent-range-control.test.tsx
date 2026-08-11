@@ -48,6 +48,16 @@ describe('RentRangeControl', () => {
     expect(onChange).toHaveBeenCalledWith(1800);
   });
 
+  it('uses a compatible slider step for an exact manually entered rent', () => {
+    render(
+      <RentRangeControl value={1725} comps={[]} bounds={{ min: 1400, max: 2050 }} onChange={() => {}} />
+    );
+
+    expect(screen.getByRole('slider')).toHaveAttribute('step', '5');
+    expect(screen.getByRole('slider')).toHaveValue('1725');
+    expect(screen.getByTestId('rent-range-control')).toHaveTextContent('$1,725');
+  });
+
   it('does not present the range minimum as a real rent while unset', () => {
     render(
       <RentRangeControl value={null} comps={[]} bounds={{ min: 500, max: 5000 }} onChange={() => {}} />

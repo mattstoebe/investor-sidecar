@@ -7,6 +7,24 @@ interface RentMarker {
   amount: number;
 }
 
+const gcd = (left: number, right: number): number => {
+  let a = Math.abs(left);
+  let b = Math.abs(right);
+  while (b > 0) [a, b] = [b, a % b];
+  return a;
+};
+
+/** Keeps the preferred drag increment unless a displayed value needs finer precision. */
+const alignedStep = (preferredStep: number, base: number, amounts: number[]): number => {
+  const baseInCents = Math.round(base * 100);
+  let stepInCents = Math.round(preferredStep * 100);
+  for (const amount of amounts) {
+    stepInCents = gcd(stepInCents, Math.round(amount * 100) - baseInCents);
+    if (stepInCents === 1) break;
+  }
+  return Math.max(stepInCents / 100, 0.01);
+};
+
 export default function RentRangeControl({
   value,
   comps,
@@ -23,7 +41,7 @@ export default function RentRangeControl({
   valueKind?: 'rent' | 'sale';
 }) {
   const scaleIncrement = valueKind === 'sale' ? 5000 : 50;
-  const inputStep = valueKind === 'sale' ? 1000 : 10;
+  const preferredInputStep = valueKind === 'sale' ? 1000 : 10;
   const resolvedAriaLabel = ariaLabel ?? (valueKind === 'sale' ? 'Selected after-repair value' : 'Selected monthly rent');
   const formatAmount = (amount: number) => `$${amount.toLocaleString()}${valueKind === 'rent' ? '/mo' : ''}`;
   const scale = useMemo(() => {
@@ -37,6 +55,11 @@ export default function RentRangeControl({
   }, [bounds.max, bounds.min, comps, scaleIncrement, value]);
 
   const selected = Math.min(scale.max, Math.max(scale.min, Number(value) || scale.min));
+  const inputStep = alignedStep(
+    preferredInputStep,
+    scale.min,
+    [selected, ...comps.map((comp) => comp.amount)]
+  );
   const hasSelectedValue = Number(value) > 0;
   const percent = (amount: number) => scale.max === scale.min
     ? 0
