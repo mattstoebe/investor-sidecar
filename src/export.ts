@@ -1,6 +1,6 @@
 import { parseMoney } from './analysis';
 import { resolveMode } from './modes';
-import type { House, GlobalParameters, Comp } from './App';
+import type { Comp, GlobalParameters, House } from './types';
 import { grossUnitRent, rentUnitGroupLabel } from './unit-rents';
 
 export interface FormulaCell {

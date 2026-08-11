@@ -6,11 +6,10 @@ import type { FlipAnalysis } from './flip';
 import { analyzeBrrrr, BRRRR_METRICS } from './brrrr';
 import type { BrrrrAnalysis } from './brrrr';
 import type { ErasedMetricDef, MetricKey } from './metrics';
-import type { ParamKey } from './params';
-import type { House, GlobalParameters } from './App';
+import type { GlobalParameters, House, ModeId, ParamKey } from './types';
 import { grossUnitRent } from './unit-rents';
 
-export type ModeId = 'rental' | 'flip' | 'brrrr';
+export type { ModeId } from './types';
 
 export interface SectionDef {
   id: string;

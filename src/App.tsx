@@ -43,10 +43,29 @@ import {
   validateUnitMix
 } from './unit-rents';
 import type { RentUnitGroup, UnitRentConfig } from './unit-rents';
+import type {
+  Comp,
+  GlobalParameters,
+  House,
+  PanelFontSize,
+  RentEstimate,
+  SortOrder
+} from './types';
 
 export type { RentUnitGroup, UnitRentConfig } from './unit-rents';
+export type {
+  Comp,
+  GlobalParameters,
+  House,
+  ListingDetails,
+  ListingTaxDetails,
+  PanelFontSize,
+  RentEstimate,
+  SortOrder,
+  StoredLocalParams,
+  TaxHistoryEntry
+} from './types';
 
-export type PanelFontSize = 'compact' | 'standard' | 'large';
 const PANEL_FONT_PIXELS: Record<PanelFontSize, number> = {
   compact: 14,
   standard: 16,
@@ -57,90 +76,6 @@ export const PRIVACY_CONSENT_VERSION = 1;
 const PRIVACY_CONSENT_KEY = 'privacyConsentVersion';
 const PRIVACY_POLICY_URL = 'https://mattstoebe.github.io/investor-sidecar/PRIVACY';
 
-interface RentEstimate {
-  min: number;
-  iqrlow: number;
-  mid: number;
-  iqrhigh: number;
-  max: number;
-}
-
-export interface TaxHistoryEntry {
-  year: number;
-  annualAmount: number | null;
-  assessedValue: number | null;
-  landValue?: number | null;
-  improvementValue?: number | null;
-}
-
-export interface ListingTaxDetails {
-  annualAmount?: number | null;
-  year?: number | null;
-  assessedValue?: number | null;
-  landValue?: number | null;
-  improvementValue?: number | null;
-  estimatedMonthlyAmount?: number | null;
-  sourceKind?: 'public-history' | 'listing-reported' | 'payment-estimate';
-  sourceLabel?: string;
-  history?: TaxHistoryEntry[];
-}
-
-export interface ListingDetails {
-  schemaVersion?: number;
-  enrichedAt?: number;
-  source?: 'redfin' | 'zillow' | 'homes';
-  listingStatus?: 'active' | 'pending' | 'sold' | 'rental' | 'off-market' | null;
-  propertyType?: string | null;
-  yearBuilt?: number | null;
-  lotSizeSqft?: number | null;
-  parkingSpaces?: number | null;
-  stories?: number | null;
-  daysOnMarket?: number | null;
-  listedDate?: string | null;
-  mlsId?: string | null;
-  brokerage?: string | null;
-  description?: string | null;
-  tax?: ListingTaxDetails;
-  extraFacts?: Array<{ label: string; value: string }>;
-}
-
-/**
- * A comparable listing the user clipped from a rent/sold search on the site the subject
- * house was captured from. A snapshot, like the house itself -- never re-scraped.
- * Written by the worker via `addComp`/`removeComp`; see docs/comp-workflow.md.
- */
-export interface Comp {
-  source: 'redfin' | 'zillow' | 'homes';
-  propertyID: string;
-  kind: 'rent' | 'sold';
-  address: string;
-  /** Parsed monthly rent (rent comp) or price (sold comp). */
-  amount: number;
-  /**
-   * What the site called the number. Non-disclosure states (TX) never show a sold price;
-   * `last-list` is the honest fallback and must render distinctly from a real sold price.
-   */
-  amountLabel: 'rent' | 'list' | 'sold' | 'last-list';
-  /** Sale comps may be active listings; missing means a legacy sold comp. */
-  listingStatus?: 'active' | 'sold';
-  beds: string;
-  baths: string;
-  sqft: string;
-  url: string;
-  /** Alternate website listings retained when address dedupe merges a physical comp. */
-  listingLinks?: Array<{
-    source: 'redfin' | 'zillow' | 'homes';
-    propertyID?: string;
-    url: string;
-  }>;
-  /** From the card sash, sold comps only. */
-  soldDate?: string | null;
-  capturedAt: number;
-  /** Rent comps are scoped to one manually-defined unit layout. Absent on legacy,
-   * property-level rent comps and every sale comp. */
-  unitGroupId?: string;
-}
-
 type CompSearchSource = 'redfin' | 'zillow' | 'homes';
 type MapVisibilityState = { defaultVisible: boolean; exceptions: string[] };
 
@@ -149,133 +84,6 @@ const COMP_SEARCH_SOURCES: Array<{ id: CompSearchSource; label: string; classNam
   { id: 'zillow', label: 'Zillow', className: 'text-blue-600 dark:text-blue-400' },
   { id: 'homes', label: 'Homes', className: 'text-emerald-600 dark:text-emerald-400' }
 ];
-
-export interface House {
-  /** Which site this was captured from. Absent on records saved before multi-site
-   *  support, which were all Redfin -- houseKey() defaults accordingly. */
-  source?: 'redfin' | 'zillow' | 'homes';
-  address: string;
-  price: string;
-  beds: string;
-  baths: string;
-  sqft: string;
-  propertyID: string;
-  url: string;
-  /** May be absent when a results page does not expose a coordinate record for this listing. */
-  latitude: number | null;
-  longitude: number | null;
-  /**
-   * Written by the tax/rent service, which was removed before the store release and is
-   * coming back with real auth (see the header of public/scripts/background.js). Nothing
-   * populates these today, so they are absent on every house captured by this build --
-   * but the panel still renders them when present, which is what keeps restoring the
-   * service a server-side change rather than a panel rewrite. Old stored records may
-   * still carry them.
-   */
-  rentEstimate?: RentEstimate | null;
-  rentError?: string | null;
-  apiTaxRate?: number | null;
-  taxError?: string | null;
-  hoa?: number;
-  /** Canonical facts captured from the listing's full detail page. */
-  details?: ListingDetails;
-  /**
-   * Bumped by the worker on every write to this house, and stamped with the id of whoever
-   * caused it. Together they let a card tell a write it made itself -- which it must ignore,
-   * having newer keystrokes in hand -- from one it didn't, which it must adopt. Absent on
-   * records written before revisions existed; missing counts as 0. See stampRevision in
-   * public/scripts/house-storage.js and src/useHouseParams.ts.
-   */
-  rev?: number;
-  lastWriter?: string | null;
-  localParams?: StoredLocalParams;
-  /**
-   * Rent/sold comps the user clipped for this house. Written without bumping `rev` --
-   * see docs/comp-workflow.md rule A1 -- so a comp landing never discards keystrokes
-   * mid-debounce in this or any other mounted card.
-   */
-  comps?: Comp[];
-}
-
-/**
- * Per-house overrides as they sit in storage: any param the registry defines, plus the mode.
- *
- * Keyed off ParamKey rather than spelled out, so a mode's new field needs no edit here.
- * Partial throughout because absent and null differ -- absent means untouched, null means the
- * user cleared it and chose to inherit.
- */
-export type StoredLocalParams = {
-  /** Per-house calculator mode; null inherits the panel-level one. */
-  mode?: ModeId | null;
-  /** Monthly rent, under the key it has had since a slider was the only way to set it. */
-  sliderValue?: number;
-  /** Whether the property-level rent is automatic or has been claimed by the user. */
-  rentValueSource?: RentValueSource;
-  /** Optional, user-initiated unit-rent workflow. Disabled configurations retain their
-   * groups so switching back to a single rent never destroys comp work. */
-  unitRent?: UnitRentConfig | null;
-  /** Optional per-strategy metric choices for this card. Missing modes inherit global. */
-  cardMetrics?: Partial<Record<ModeId, MetricKey[]>>;
-  /** Per-house down-payment input style; null inherits the panel default. */
-  downPaymentMode?: DownPaymentMode | null;
-  /** Per-house dollar amount when downPaymentMode is dollars; null inherits its default. */
-  downPaymentDollars?: number | null;
-} & Partial<Record<Exclude<ParamKey, 'monthlyRent'>, number | null>>;
-
-/**
- * Investing assumptions that apply to every house unless a specific listing overrides
- * them in its own Purchase/Expenses dropdown. Keeping these here (rather than baked
- * into each house) is what lets a new capture compute a credible answer immediately.
- */
-export interface GlobalParameters {
-  percentDown: number;
-  downPaymentMode: DownPaymentMode;
-  downPaymentDollars: number;
-  interestRate: number;
-  /**
-   * Which metrics a card's one-line strip shows, per mode. UI-only; the math layer ignores it.
-   *
-   * Per mode because the selection cannot be shared: a card showing a flip has no DSCR and no
-   * cap rate to display, so one global list of rental keys is meaningless the moment a second
-   * mode exists. Migrated from the old flat array by v3.
-   */
-  cardMetrics: Partial<Record<ModeId, MetricKey[]>>;
-  /** Panel-level calculator mode, overridable per house via localParams.mode. */
-  mode: ModeId;
-  isDarkMode: boolean;
-  /** Persisted panel density. Applied at the rem root so text and click targets scale together. */
-  fontSize: PanelFontSize;
-  propertyTaxRate?: number | null;
-  vacancyRate: number;
-  maintenanceRate: number;
-  capExRate: number;
-  managementRate: number;
-  insuranceRate: number;
-  /** % of price, added to cash invested (not an ongoing expense). */
-  closingCostRate: number;
-  /** Annual % of loan amount, applied automatically only when down payment < 20%. */
-  pmiRate: number;
-
-  // Flip and BRRRR defaults. Held here for the same reason every other assumption is: they
-  // describe how the user invests in general, so a house captured under one of those modes
-  // computes something credible before any per-house figure is entered. The two that cannot
-  // be defaulted -- after-repair value and rehab budget -- are deliberately absent.
-  /** Purchase to sale, in months, including time on market. */
-  holdMonths: number;
-  /** Agent, title and concessions as a % of the sale price. */
-  sellingCostRate: number;
-  /** The % of ARV the 70% rule allows before rehab. Markets run 65-75. */
-  maoRulePercent: number;
-  /** How much of the after-repair value a refinance covers. */
-  refiLtv: number;
-  refiRate: number;
-  /** Refinance costs as a % of the new loan. */
-  refiCostRate: number;
-  /** Months a lender makes you wait after the rehab before lending against the new value. */
-  seasoningMonths: number;
-  /** Schema version of stored assumptions, so a defaults change can be applied once. */
-  paramsVersion?: number;
-}
 
 /**
  * Bump when a defaults change must reach users who already have stored settings, and add
@@ -2321,8 +2129,6 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
  * a mixed-mode board sort at all: a flip has no cap rate to rank by, and a hardcoded 'caprate'
  * case would have had nothing sensible to return for one.
  */
-export type SortOrder = 'newest' | MetricKey;
-
 export const NEWEST_FIRST_LABEL = 'Newest first';
 
 /** The metric a sort order ranks by, or null for houses that don't compute a real value for it (they sink to the bottom). */

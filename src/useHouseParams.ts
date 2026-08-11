@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { House } from './App';
+import type { House } from './types';
 import { PARAM_KEYS } from './params';
 import type { ParamKey } from './params';
 
