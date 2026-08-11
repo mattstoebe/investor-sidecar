@@ -114,12 +114,12 @@ var SidecarParsers = (function () {
 
     // "HOA fee: $250", "HOA dues $250", "HOA: $250". Requires the $ sigil and allows
     // at most a few spaces, so a bare heading can't reach a distant number.
-    const afterWithSigil = s.match(/HOA(?:\s*(?:fee|due|dues|assessment)s?)?\s*[:\-]?\s{0,3}\$\s?([\d,]+)/i);
+    const afterWithSigil = s.match(/HOA(?:\s*(?:fee|due|dues|assessment)s?)?\s*[:-]?\s{0,3}\$\s?([\d,]+)/i);
     if (afterWithSigil) return toNumber(afterWithSigil[1]);
 
     // Unsigiled but explicitly labelled and punctuated: "HOA fee: 250". The fee word
     // plus the colon is what makes this safe -- a heading alone won't match.
-    const labelled = s.match(/HOA\s*(?:fee|due|dues|assessment)s?\s*[:\-]\s{0,3}([\d,]+)/i);
+    const labelled = s.match(/HOA\s*(?:fee|due|dues|assessment)s?\s*[:-]\s{0,3}([\d,]+)/i);
     if (labelled) return toNumber(labelled[1]);
 
     return null;

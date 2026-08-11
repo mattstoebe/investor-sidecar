@@ -9,7 +9,6 @@ import { mergeCompSession } from './comp-session.js';
 import { appendSidecarNotice, dismissSidecarNotice } from './sidecar-notices.js';
 
 const COMP_SESSION_STALE_MS = 6 * 60 * 60 * 1000;
-const DEFAULT_MAP_VISIBILITY = { defaultVisible: false, exceptions: [] };
 
 function normalizeMapVisibility(value, legacyDefault = false) {
     const defaultVisible = typeof value?.defaultVisible === 'boolean'
