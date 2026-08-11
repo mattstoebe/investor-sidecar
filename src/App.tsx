@@ -9,21 +9,33 @@ import {
   METRICS,
   TONE_CLASSES,
   CARD_METRIC_COUNT,
-  DEFAULT_CARD_METRICS,
   resolveCardMetrics
 } from './metrics';
 import type { MetricKey, StatTone } from './metrics';
 import {
-  MODES, DEFAULT_MODE, resolveMode, hasMultipleModes, MODE_IDS,
+  MODES, resolveMode, hasMultipleModes, MODE_IDS,
   analyzeStoredHouse, storedOverrides, missingRequirement
 } from './modes';
 import type { ModeId, SectionDef, ModeOverrides } from './modes';
 import { useHouseParams } from './useHouseParams';
-import { PARAMS, inheritedValue } from './params';
 import type { ParamKey } from './params';
 import UnitMixEditor from './UnitMixEditor';
 import RentRangeControl from './RentRangeControl';
 import BoundedTooltip from './BoundedTooltip';
+import {
+  DropdownArrow,
+  GlobalNumberField,
+  ParamField,
+  ReadOnlyRowValue,
+  StatChip,
+  useNumericTextBuffer
+} from './fields';
+import { displayPrice, EM_DASH, formatMoney, formatPercent } from './format';
+import {
+  cardMetricsFor,
+  DEFAULT_GLOBAL_PARAMETERS,
+  migrateGlobalParams
+} from './settings';
 import {
   averageRent,
   evidenceRangeBounds,
@@ -65,6 +77,11 @@ export type {
   StoredLocalParams,
   TaxHistoryEntry
 } from './types';
+export {
+  CURRENT_PARAMS_VERSION,
+  DEFAULT_GLOBAL_PARAMETERS,
+  migrateGlobalParams
+} from './settings';
 
 const PANEL_FONT_PIXELS: Record<PanelFontSize, number> = {
   compact: 14,
@@ -84,80 +101,6 @@ const COMP_SEARCH_SOURCES: Array<{ id: CompSearchSource; label: string; classNam
   { id: 'zillow', label: 'Zillow', className: 'text-blue-600 dark:text-blue-400' },
   { id: 'homes', label: 'Homes', className: 'text-emerald-600 dark:text-emerald-400' }
 ];
-
-/**
- * Bump when a defaults change must reach users who already have stored settings, and add
- * the corresponding step to migrateGlobalParams.
- */
-export const CURRENT_PARAMS_VERSION = 4;
-
-export const DEFAULT_GLOBAL_PARAMETERS: GlobalParameters = {
-  percentDown: 20,
-  downPaymentMode: 'percent',
-  downPaymentDollars: 0,
-  interestRate: 7,
-  cardMetrics: { rental: DEFAULT_CARD_METRICS },
-  mode: DEFAULT_MODE,
-  isDarkMode: false,
-  fontSize: 'standard',
-  propertyTaxRate: null,
-  vacancyRate: 0,
-  maintenanceRate: 0,
-  capExRate: 0,
-  managementRate: 0,
-  insuranceRate: 0.35,
-  closingCostRate: 3,
-  pmiRate: 0.5,
-  holdMonths: 6,
-  sellingCostRate: 7,
-  maoRulePercent: 70,
-  refiLtv: 75,
-  refiRate: 7.5,
-  refiCostRate: 2,
-  seasoningMonths: 6,
-  paramsVersion: CURRENT_PARAMS_VERSION
-};
-
-const RENT_SCALED_RATE_KEYS = ['vacancyRate', 'maintenanceRate', 'capExRate', 'managementRate'] as const;
-
-export function migrateGlobalParams(stored: Partial<GlobalParameters>): GlobalParameters {
-  const merged = { ...DEFAULT_GLOBAL_PARAMETERS, ...stored };
-  if ((stored.paramsVersion ?? 0) < 2) {
-    for (const key of RENT_SCALED_RATE_KEYS) merged[key] = 0;
-    if (merged.interestRate > 0 && merged.interestRate < 1) {
-      merged.interestRate *= 100;
-    }
-  }
-  if (Array.isArray(merged.cardMetrics)) {
-    merged.cardMetrics = { rental: merged.cardMetrics as MetricKey[] };
-  } else if (!merged.cardMetrics || typeof merged.cardMetrics !== 'object') {
-    merged.cardMetrics = {};
-  }
-  merged.mode = resolveMode(null, merged.mode).value;
-  if (!['compact', 'standard', 'large'].includes(merged.fontSize)) {
-    merged.fontSize = 'standard';
-  }
-  if (merged.downPaymentMode !== 'percent' && merged.downPaymentMode !== 'dollars') {
-    merged.downPaymentMode = 'percent';
-  }
-  if (!Number.isFinite(merged.downPaymentDollars) || merged.downPaymentDollars < 0) {
-    merged.downPaymentDollars = 0;
-  }
-  // v4 removes the old max-cash cap. It silently changed leverage without changing the
-  // visible percent, so old values are deliberately discarded rather than reinterpreted.
-  delete (merged as unknown as Record<string, unknown>).maxDown;
-  merged.paramsVersion = CURRENT_PARAMS_VERSION;
-  return merged;
-}
-
-export function cardMetricsFor(params: GlobalParameters, mode: ModeId): MetricKey[] {
-  const definition = MODES[mode];
-  return resolveCardMetrics(
-    params.cardMetrics?.[mode],
-    definition.metrics.map((metric) => metric.key),
-    definition.defaultMetrics
-  );
-}
 
 function MetricSelects({ mode, selected, onChange, idPrefix = 'cardMetric', ariaPrefix = 'Card metric' }: {
   mode: ModeId;
@@ -211,214 +154,6 @@ const compKey = (comp: Comp) => [
   comp.source, comp.propertyID, comp.kind,
   comp.kind === 'rent' ? (comp.unitGroupId ?? '') : ''
 ].join(':').replace(/:$/, '');
-
-const formatMoney = (value: number) =>
-  value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
-
-const formatPercent = (value: number | null, digits = 1) =>
-  value === null || !Number.isFinite(value) ? '—' : `${value.toFixed(digits)}%`;
-
-const displayPrice = (raw: string | number | null | undefined) => {
-  const parsed = parseMoney(raw);
-  if (parsed !== null) return `$${parsed.toLocaleString()}`;
-  const text = raw === null || raw === undefined ? '' : String(raw).trim();
-  return text || '—';
-};
-
-function useNumericTextBuffer(
-  value: number | null,
-  onChange: (value: number | null) => void,
-  { min, max, format, onCommit }: {
-    min?: number;
-    max?: number;
-    format?: (value: number) => string;
-    onCommit?: () => void;
-  } = {}
-) {
-  const display = (v: number | null) => (v === null || v === undefined ? '' : (format ? format(v) : String(v)));
-  const [text, setText] = useState(display(value));
-  const lastEmitted = useRef(value);
-
-  useEffect(() => {
-    if (value !== lastEmitted.current) {
-      setText(display(value));
-      lastEmitted.current = value;
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [value]);
-
-  const handleInput = (raw: string) => {
-    setText(raw);
-
-    const cleaned = raw.trim().replace(/[$,\s]/g, '');
-    if (cleaned === '' || cleaned === '-') {
-      lastEmitted.current = null;
-      onChange(null);
-      return;
-    }
-
-    const parsed = Number(cleaned);
-    if (!Number.isFinite(parsed)) return;
-
-    let clamped = parsed;
-    if (min !== undefined) clamped = Math.max(clamped, min);
-    if (max !== undefined) clamped = Math.min(clamped, max);
-    lastEmitted.current = clamped;
-    onChange(clamped);
-  };
-
-  const handleBlur = () => {
-    const committed = lastEmitted.current;
-    const cleaned = text.trim().replace(/[$,\s]/g, '');
-    const typed = cleaned === '' || cleaned === '-' ? null : Number(cleaned);
-    const agrees = committed === null
-      ? typed === null
-      : Number.isFinite(typed) && typed === committed;
-
-    if (agrees) {
-      if (format && committed !== null) setText(format(committed));
-    } else {
-      setText(display(committed));
-    }
-    onCommit?.();
-  };
-
-  return { text, handleInput, handleBlur };
-}
-
-function ParamField({
-  paramKey, value, globals, onChange, onCommit, testId, placeholder
-}: {
-  paramKey: ParamKey;
-  value: number | null;
-  globals: GlobalParameters;
-  onChange: (value: number | null) => void;
-  onCommit?: () => void;
-  testId?: string;
-  placeholder?: string;
-}) {
-  const def = PARAMS[paramKey];
-  const inherited = inheritedValue(paramKey, globals);
-  const isMoney = def.unit === 'dollar';
-  const { text, handleInput, handleBlur } = useNumericTextBuffer(value, onChange, {
-    min: 0,
-    max: def.max,
-    format: isMoney ? (v) => `$${v.toLocaleString()}` : undefined,
-    onCommit
-  });
-  const isOverridden = value !== null && value !== undefined;
-  const suffix = def.unit === 'percent' ? '%' : def.unit === 'months' ? 'mo' : null;
-
-  return (
-    <div className="flex items-center gap-2">
-      {inherited !== null && (
-        <span
-          title={isOverridden ? 'Overridden for this house' : 'Inherited from global defaults'}
-          className={`h-1.5 w-1.5 rounded-full shrink-0 ${isOverridden ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
-        />
-      )}
-      <label className="text-sm text-gray-600 dark:text-gray-300 flex-1 min-w-0 whitespace-nowrap" title={def.hint}>
-        {def.label}
-      </label>
-      <input
-        type="text"
-        inputMode="decimal"
-        data-testid={testId ?? (def.unit === 'percent' ? `rate-field-${def.label}` : `param-${paramKey}`)}
-        className={`border rounded p-1 text-sm text-right shrink-0 bg-white dark:bg-gray-700 text-gray-700 dark:text-gray-300 ${
-          isMoney ? 'w-24' : 'w-14'
-        } ${isOverridden ? 'border-blue-400 dark:border-blue-500' : 'border-gray-300 dark:border-gray-600'}`}
-        placeholder={placeholder ?? (inherited !== null ? String(inherited) : (def.placeholder ?? ''))}
-        value={text}
-        onChange={(e) => handleInput(e.target.value)}
-        onBlur={handleBlur}
-      />
-      {suffix && <span className="text-xs text-gray-500 dark:text-gray-400 shrink-0 w-4">{suffix}</span>}
-    </div>
-  );
-}
-
-function GlobalNumberField({
-  id, label, value, onChange, max, suffix = '%', placeholder
-}: {
-  id: string;
-  label: string;
-  value: number | null;
-  onChange: (value: number | null) => void;
-  max?: number;
-  suffix?: string | null;
-  placeholder?: string;
-}) {
-  const { text, handleInput, handleBlur } = useNumericTextBuffer(value, onChange, { min: 0, max });
-  return (
-    <div className="flex flex-col">
-      <label htmlFor={id} className="mb-1 text-xs leading-tight text-gray-600 dark:text-gray-400 min-h-[2rem] flex items-end">{label}</label>
-      <div className="relative">
-        <input
-          id={id}
-          type="text"
-          inputMode="decimal"
-          className="w-full rounded border border-gray-300 dark:border-gray-600 p-2 pr-8 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100"
-          placeholder={placeholder}
-          value={text}
-          onChange={(e) => handleInput(e.target.value)}
-          onBlur={handleBlur}
-        />
-        {suffix && <span className="absolute right-2.5 top-1/2 -translate-y-1/2 text-xs text-gray-400 dark:text-gray-500">{suffix}</span>}
-      </div>
-    </div>
-  );
-}
-
-function StatChip({ label, longLabel, formula, formulaNote, value, tone = 'neutral', testId }: {
-  label: string;
-  longLabel: string;
-  formula: string;
-  formulaNote?: string;
-  value: string;
-  tone?: StatTone;
-  testId?: string;
-}) {
-  return (
-    <div className="relative flex flex-col min-w-0">
-      <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500">
-        <span className="truncate">{label}</span>
-        <BoundedTooltip
-          label={`${longLabel} formula`}
-          content={(
-            <>
-              <span className="block font-semibold text-white">{longLabel}</span>
-              <span className="mt-1 block rounded bg-white/10 px-2 py-1.5 font-mono text-[11px] leading-relaxed text-gray-100">
-                {formula}
-              </span>
-              {formulaNote && <span className="mt-1.5 block text-gray-300">{formulaNote}</span>}
-            </>
-          )}
-        >
-          <button
-            type="button"
-            aria-label={`How ${longLabel} is calculated`}
-            className="shrink-0 rounded-full text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-500 dark:text-gray-500 dark:hover:text-gray-300"
-          >
-            <svg aria-hidden="true" className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
-              <path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm0-9a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0v-4a1 1 0 0 1 1-1Zm0-3.25a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z" clipRule="evenodd" />
-            </svg>
-          </button>
-        </BoundedTooltip>
-      </span>
-      <span data-testid={testId} className={`text-sm font-semibold tabular-nums truncate ${TONE_CLASSES[tone]}`}>
-        {value}
-      </span>
-    </div>
-  );
-}
-
-function ReadOnlyRowValue({ value }: { value: string }) {
-  return (
-    <span className="flex-1 min-w-0 text-sm text-right tabular-nums text-gray-700 dark:text-gray-300 truncate">
-      {value}
-    </span>
-  );
-}
 
 /**
  * What to ask for when a mode is missing an input it needs. A rental without rent is not an
@@ -590,8 +325,6 @@ const TOGGLE_TEST_IDS: Record<string, string> = {
   rent: 'toggle-income',
   expenses: 'toggle-expenses'
 };
-
-const EM_DASH = '\u2014';
 
 const PROMPT_FOR_MISSING: Record<string, string> = {
   monthlyRent: 'Enter expected rent below to see returns',
@@ -961,17 +694,6 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
     sliderValue === 0 ? null : sliderValue,
     (value) => setPropertyRent(value, 'manual'),
     { min: 0, format: dollarFormat, onCommit: commit }
-  );
-
-  const DropdownArrow = ({ isOpen }: { isOpen: boolean }) => (
-    <svg 
-      className={`w-6 h-6 transform transition-transform duration-200 ${isOpen ? 'rotate-180' : ''} text-black dark:text-gray-200`}
-      fill="none" 
-      stroke="currentColor" 
-      viewBox="0 0 24 24"
-    >
-      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-    </svg>
   );
 
   useEffect(() => {
