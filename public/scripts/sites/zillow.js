@@ -532,6 +532,13 @@ var ZillowAdapter = (function () {
       };
     },
 
+    /** Zillow's ld+json rental price is a bare number; retain the rendered /mo and +. */
+    detailCompFacts() {
+      const price = document.querySelector('[data-testid="price"]')?.textContent?.trim() ?? null;
+      if (!/(?:\/\s*mo|per\s+month)/i.test(price ?? '')) return null;
+      return { amountText: price, priceLabel: null, soldDateText: '' };
+    },
+
     /** Results-page cards are <article id="zpid_NNNN">; [data-test="property-card"] matched nothing. */
     findCardElements() {
       return [...document.querySelectorAll('article[id^="zpid_"]')];

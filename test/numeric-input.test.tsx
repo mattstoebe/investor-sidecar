@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { render, screen, fireEvent } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
+import { render, screen, fireEvent, waitFor } from '@testing-library/react';
 import { HouseCard, ParametersSelector, DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { House, GlobalParameters } from '../src/App';
 
@@ -199,6 +199,36 @@ describe('numeric input typing', () => {
     fireEvent.change(input, { target: { value: '' } });
     expect(input.value).toBe('');
   });
+
+  it('switches a property from percent to dollars without changing the economic amount', () => {
+    openPurchaseDropdown();
+    expect(screen.getByText(/\$80,000 · 20\.0%/)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId('down-payment-mode-dollars'));
+    const dollars = screen.getByTestId('down-payment-dollars') as HTMLInputElement;
+    expect(dollars.value).toBe('$80,000');
+    expect(screen.getByText('$320,000')).toBeInTheDocument();
+
+    fireEvent.change(dollars, { target: { value: '40000' } });
+    expect(screen.getByText(/\$40,000 · 10\.0%/)).toBeInTheDocument();
+    expect(screen.getByText('$360,000')).toBeInTheDocument();
+  });
+
+  it('persists a property dollar-mode override through the worker-owned write path', async () => {
+    openPurchaseDropdown();
+    fireEvent.click(screen.getByTestId('down-payment-mode-dollars'));
+    const dollars = screen.getByTestId('down-payment-dollars') as HTMLInputElement;
+    fireEvent.change(dollars, { target: { value: '50000' } });
+    fireEvent.blur(dollars);
+
+    await waitFor(() => {
+      const writes = vi.mocked(chrome.runtime.sendMessage).mock.calls
+        .map(([message]) => message as { action?: string; localParams?: Record<string, unknown> })
+        .filter((message) => message.action === 'updateLocalParams');
+      expect(writes.some((message) => message.localParams?.downPaymentMode === 'dollars')).toBe(true);
+      expect(writes.some((message) => message.localParams?.downPaymentDollars === 50000)).toBe(true);
+    });
+  });
 });
 
 /**
@@ -251,10 +281,41 @@ describe('clamped values are reconciled on blur', () => {
 
   it('reconciles a global assumption field as well as a per-house one', () => {
     render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={() => {}} />);
+    fireEvent.click(screen.getByText('Global Parameters'));
     const input = document.getElementById('vacancyRateInput') as HTMLInputElement; // max 100
 
     fireEvent.change(input, { target: { value: '250' } });
     fireEvent.blur(input);
     expect(input.value).toBe('100');
+  });
+
+  it('starts global parameters collapsed and opens them on request', () => {
+    render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={() => {}} />);
+    const input = document.getElementById('vacancyRateInput')!;
+    const content = input.closest('.space-y-5');
+
+    expect(content).toHaveClass('hidden');
+    fireEvent.click(screen.getByText('Global Parameters'));
+    expect(content).not.toHaveClass('hidden');
+  });
+
+  it('offers persisted compact, standard, and large panel text sizes', () => {
+    const setParameters = vi.fn();
+    render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={setParameters} />);
+    fireEvent.click(screen.getByText('Global Parameters'));
+
+    expect(screen.getByTestId('font-size-standard')).toHaveAttribute('aria-pressed', 'true');
+    fireEvent.click(screen.getByTestId('font-size-large'));
+    expect(setParameters).toHaveBeenCalledWith(expect.objectContaining({ fontSize: 'large' }));
+  });
+
+  it('offers percent or dollar defaults without a max-cash cap', () => {
+    const setParameters = vi.fn();
+    render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={setParameters} />);
+    fireEvent.click(screen.getByText('Global Parameters'));
+
+    expect(screen.queryByText(/max cash down/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('global-down-payment-mode-dollars'));
+    expect(setParameters).toHaveBeenCalledWith(expect.objectContaining({ downPaymentMode: 'dollars' }));
   });
 });

@@ -1,6 +1,6 @@
-import { useState, useEffect, useMemo, useRef, useCallback, lazy, Suspense } from 'react'
+import { useState, useEffect, useMemo, useRef, useCallback, useId, lazy, Suspense } from 'react'
 import { parseMoney } from './analysis';
-import type { OperatingBreakdown } from './analysis';
+import type { DownPaymentMode, OperatingBreakdown } from './analysis';
 // Lazy so recharts stays out of the panel's initial bundle; see RentChart.tsx.
 const RentChart = lazy(() => import('./RentChart'));
 import { buildWorkbook } from './export';
@@ -21,7 +21,41 @@ import type { ModeId, SectionDef, ModeOverrides } from './modes';
 import { useHouseParams } from './useHouseParams';
 import { PARAMS, inheritedValue } from './params';
 import type { ParamKey } from './params';
-import CompDots from './CompDots';
+import UnitMixEditor from './UnitMixEditor';
+import RentRangeControl from './RentRangeControl';
+import BoundedTooltip from './BoundedTooltip';
+import {
+  averageRent,
+  evidenceRangeBounds,
+  migrateRentValueSource,
+  rentRangeBounds,
+  resolveRentValue
+} from './rent-values';
+import type { RentValueSource } from './rent-values';
+import {
+  compListingLinks,
+  mergeDuplicateComps,
+  samePhysicalComp
+} from '../public/scripts/comp-dedupe.js';
+import {
+  grossUnitRent,
+  rentUnitGroupLabel,
+  validateUnitMix
+} from './unit-rents';
+import type { RentUnitGroup, UnitRentConfig } from './unit-rents';
+
+export type { RentUnitGroup, UnitRentConfig } from './unit-rents';
+
+export type PanelFontSize = 'compact' | 'standard' | 'large';
+const PANEL_FONT_PIXELS: Record<PanelFontSize, number> = {
+  compact: 14,
+  standard: 16,
+  large: 18
+};
+
+export const PRIVACY_CONSENT_VERSION = 1;
+const PRIVACY_CONSENT_KEY = 'privacyConsentVersion';
+const PRIVACY_POLICY_URL = 'https://mattstoebe.github.io/investor-sidecar/PRIVACY';
 
 interface RentEstimate {
   min: number;
@@ -93,9 +127,18 @@ export interface Comp {
   baths: string;
   sqft: string;
   url: string;
+  /** Alternate website listings retained when address dedupe merges a physical comp. */
+  listingLinks?: Array<{
+    source: 'redfin' | 'zillow' | 'homes';
+    propertyID?: string;
+    url: string;
+  }>;
   /** From the card sash, sold comps only. */
   soldDate?: string | null;
   capturedAt: number;
+  /** Rent comps are scoped to one manually-defined unit layout. Absent on legacy,
+   * property-level rent comps and every sale comp. */
+  unitGroupId?: string;
 }
 
 type CompSearchSource = 'redfin' | 'zillow' | 'homes';
@@ -118,7 +161,7 @@ export interface House {
   sqft: string;
   propertyID: string;
   url: string;
-  /** Absent (null) on any house captured from a Zillow results card -- see zillow.js. */
+  /** May be absent when a results page does not expose a coordinate record for this listing. */
   latitude: number | null;
   longitude: number | null;
   /**
@@ -166,6 +209,17 @@ export type StoredLocalParams = {
   mode?: ModeId | null;
   /** Monthly rent, under the key it has had since a slider was the only way to set it. */
   sliderValue?: number;
+  /** Whether the property-level rent is automatic or has been claimed by the user. */
+  rentValueSource?: RentValueSource;
+  /** Optional, user-initiated unit-rent workflow. Disabled configurations retain their
+   * groups so switching back to a single rent never destroys comp work. */
+  unitRent?: UnitRentConfig | null;
+  /** Optional per-strategy metric choices for this card. Missing modes inherit global. */
+  cardMetrics?: Partial<Record<ModeId, MetricKey[]>>;
+  /** Per-house down-payment input style; null inherits the panel default. */
+  downPaymentMode?: DownPaymentMode | null;
+  /** Per-house dollar amount when downPaymentMode is dollars; null inherits its default. */
+  downPaymentDollars?: number | null;
 } & Partial<Record<Exclude<ParamKey, 'monthlyRent'>, number | null>>;
 
 /**
@@ -175,7 +229,8 @@ export type StoredLocalParams = {
  */
 export interface GlobalParameters {
   percentDown: number;
-  maxDown: number | null;
+  downPaymentMode: DownPaymentMode;
+  downPaymentDollars: number;
   interestRate: number;
   /**
    * Which metrics a card's one-line strip shows, per mode. UI-only; the math layer ignores it.
@@ -188,6 +243,8 @@ export interface GlobalParameters {
   /** Panel-level calculator mode, overridable per house via localParams.mode. */
   mode: ModeId;
   isDarkMode: boolean;
+  /** Persisted panel density. Applied at the rem root so text and click targets scale together. */
+  fontSize: PanelFontSize;
   propertyTaxRate?: number | null;
   vacancyRate: number;
   maintenanceRate: number;
@@ -224,15 +281,17 @@ export interface GlobalParameters {
  * Bump when a defaults change must reach users who already have stored settings, and add
  * the corresponding step to migrateGlobalParams.
  */
-export const CURRENT_PARAMS_VERSION = 3;
+export const CURRENT_PARAMS_VERSION = 4;
 
 export const DEFAULT_GLOBAL_PARAMETERS: GlobalParameters = {
   percentDown: 20,
-  maxDown: null,
+  downPaymentMode: 'percent',
+  downPaymentDollars: 0,
   interestRate: 7,
   cardMetrics: { rental: DEFAULT_CARD_METRICS },
   mode: DEFAULT_MODE,
   isDarkMode: false,
+  fontSize: 'standard',
   propertyTaxRate: null,
   vacancyRate: 0,
   maintenanceRate: 0,
@@ -267,6 +326,18 @@ export function migrateGlobalParams(stored: Partial<GlobalParameters>): GlobalPa
     merged.cardMetrics = {};
   }
   merged.mode = resolveMode(null, merged.mode).value;
+  if (!['compact', 'standard', 'large'].includes(merged.fontSize)) {
+    merged.fontSize = 'standard';
+  }
+  if (merged.downPaymentMode !== 'percent' && merged.downPaymentMode !== 'dollars') {
+    merged.downPaymentMode = 'percent';
+  }
+  if (!Number.isFinite(merged.downPaymentDollars) || merged.downPaymentDollars < 0) {
+    merged.downPaymentDollars = 0;
+  }
+  // v4 removes the old max-cash cap. It silently changed leverage without changing the
+  // visible percent, so old values are deliberately discarded rather than reinterpreted.
+  delete (merged as unknown as Record<string, unknown>).maxDown;
   merged.paramsVersion = CURRENT_PARAMS_VERSION;
   return merged;
 }
@@ -280,6 +351,42 @@ export function cardMetricsFor(params: GlobalParameters, mode: ModeId): MetricKe
   );
 }
 
+function MetricSelects({ mode, selected, onChange, idPrefix = 'cardMetric', ariaPrefix = 'Card metric' }: {
+  mode: ModeId;
+  selected: MetricKey[];
+  onChange: (metrics: MetricKey[]) => void;
+  idPrefix?: string;
+  ariaPrefix?: string;
+}) {
+  return (
+    <div className="flex flex-col gap-2">
+      {Array.from({ length: CARD_METRIC_COUNT }, (_, slot) => (
+        <select
+          key={slot}
+          id={`${idPrefix}${slot}Input`}
+          aria-label={`${ariaPrefix} ${slot + 1}`}
+          className="rounded border border-gray-300 bg-white p-2 text-sm text-gray-900 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-100"
+          value={selected[slot]}
+          onChange={(event) => {
+            const next = [...selected];
+            const chosen = event.target.value as MetricKey;
+            // Picking a metric already in another slot swaps the two, preventing a
+            // duplicate while preserving the user's other choice.
+            const existing = next.indexOf(chosen);
+            if (existing !== -1) next[existing] = next[slot];
+            next[slot] = chosen;
+            onChange(next);
+          }}
+        >
+          {MODES[mode].metrics.map((metric) => (
+            <option key={metric.key} value={metric.key}>{metric.longLabel}</option>
+          ))}
+        </select>
+      ))}
+    </div>
+  );
+}
+
 const SITE_NAMES: Record<'redfin' | 'zillow' | 'homes', string> = {
   redfin: 'Redfin',
   zillow: 'Zillow',
@@ -289,7 +396,13 @@ const SITE_NAMES: Record<'redfin' | 'zillow' | 'homes', string> = {
 export const houseKey = (house: Pick<House, 'propertyID'> & { source?: string }) =>
   `${house.source || 'redfin'}:${house.propertyID}`;
 
-const compKey = (comp: Comp) => `${comp.source}:${comp.propertyID}:${comp.kind}`;
+const houseHasMapCoordinates = (house: Pick<House, 'latitude' | 'longitude'>) =>
+  Number.isFinite(house.latitude) && Number.isFinite(house.longitude);
+
+const compKey = (comp: Comp) => [
+  comp.source, comp.propertyID, comp.kind,
+  comp.kind === 'rent' ? (comp.unitGroupId ?? '') : ''
+].join(':').replace(/:$/, '');
 
 const formatMoney = (value: number) =>
   value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -448,15 +561,42 @@ function GlobalNumberField({
   );
 }
 
-function StatChip({ label, value, tone = 'neutral', testId }: {
+function StatChip({ label, longLabel, formula, formulaNote, value, tone = 'neutral', testId }: {
   label: string;
+  longLabel: string;
+  formula: string;
+  formulaNote?: string;
   value: string;
   tone?: StatTone;
   testId?: string;
 }) {
   return (
-    <div className="flex flex-col min-w-0">
-      <span className="text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500 truncate">{label}</span>
+    <div className="relative flex flex-col min-w-0">
+      <span className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500">
+        <span className="truncate">{label}</span>
+        <BoundedTooltip
+          label={`${longLabel} formula`}
+          content={(
+            <>
+              <span className="block font-semibold text-white">{longLabel}</span>
+              <span className="mt-1 block rounded bg-white/10 px-2 py-1.5 font-mono text-[11px] leading-relaxed text-gray-100">
+                {formula}
+              </span>
+              {formulaNote && <span className="mt-1.5 block text-gray-300">{formulaNote}</span>}
+            </>
+          )}
+        >
+          <button
+            type="button"
+            aria-label={`How ${longLabel} is calculated`}
+            className="shrink-0 rounded-full text-gray-400 hover:text-gray-600 focus:outline-none focus-visible:ring-1 focus-visible:ring-violet-500 dark:text-gray-500 dark:hover:text-gray-300"
+          >
+            <svg aria-hidden="true" className="h-3 w-3" viewBox="0 0 20 20" fill="currentColor">
+              <path fillRule="evenodd" d="M10 18a8 8 0 1 0 0-16 8 8 0 0 0 0 16Zm0-9a1 1 0 0 1 1 1v4a1 1 0 1 1-2 0v-4a1 1 0 0 1 1-1Zm0-3.25a1.25 1.25 0 1 0 0 2.5 1.25 1.25 0 0 0 0-2.5Z" clipRule="evenodd" />
+            </svg>
+          </button>
+        </BoundedTooltip>
+      </span>
       <span data-testid={testId} className={`text-sm font-semibold tabular-nums truncate ${TONE_CLASSES[tone]}`}>
         {value}
       </span>
@@ -487,6 +627,108 @@ export interface UndoSummary {
   label: string | null;
 }
 
+export interface SidecarNotice {
+  id: string;
+  severity: 'info' | 'warning' | 'error';
+  source: 'redfin' | 'zillow' | 'homes';
+  propertyID: string | null;
+  address: string | null;
+  unitGroupId: string | null;
+  message: string;
+  createdAt: number;
+}
+
+interface TransientSidecarNotice {
+  id: string;
+  source: 'redfin' | 'zillow' | 'homes';
+  address: string | null;
+  message: string;
+}
+
+export function SuccessToast({ notice, onDismiss }: {
+  notice: TransientSidecarNotice;
+  onDismiss: () => void;
+}) {
+  useEffect(() => {
+    const timer = setTimeout(onDismiss, 1000);
+    return () => clearTimeout(timer);
+  }, [notice.id, onDismiss]);
+
+  return (
+    <div
+      role="status"
+      data-testid="success-toast"
+      className="fixed bottom-3 left-3 right-3 z-[70] flex items-center gap-2 rounded-lg border border-emerald-300 bg-emerald-950 px-3 py-2 text-sm text-emerald-50 shadow-lg"
+    >
+      <span aria-hidden="true" className="font-bold">✓</span>
+      <span className="min-w-0 flex-1 truncate">
+        {notice.message}{notice.address ? ` · ${notice.address}` : ''}
+      </span>
+    </div>
+  );
+}
+
+function WebsiteNoticeToast({ notice, onDismiss }: {
+  notice: SidecarNotice;
+  onDismiss: (id: string) => void;
+}) {
+  useEffect(() => {
+    const timer = setTimeout(() => onDismiss(notice.id), 2000);
+    return () => clearTimeout(timer);
+  }, [notice.id, onDismiss]);
+
+  return (
+    <div
+      role={notice.severity === 'error' ? 'alert' : 'status'}
+      className={`pointer-events-auto flex items-start gap-2 rounded-lg border px-3 py-2 text-sm shadow-lg ${
+        notice.severity === 'error'
+          ? 'border-red-300 bg-red-950 text-red-50'
+          : notice.severity === 'warning'
+            ? 'border-amber-300 bg-amber-950 text-amber-50'
+            : 'border-blue-300 bg-blue-950 text-blue-50'
+      }`}
+    >
+      <span aria-hidden="true" className="mt-0.5 shrink-0 font-bold">
+        {notice.severity === 'error' ? '!' : 'i'}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block font-semibold">
+          {SITE_NAMES[notice.source]}{notice.address ? ` · ${notice.address}` : ''}
+        </span>
+        <span className="mt-0.5 block leading-snug">{notice.message}</span>
+      </span>
+      <button
+        type="button"
+        aria-label={`Dismiss ${SITE_NAMES[notice.source]} message`}
+        className="shrink-0 rounded p-1 opacity-70 hover:bg-white/10 hover:opacity-100 focus:outline-none focus-visible:ring-2 focus-visible:ring-current"
+        onClick={() => onDismiss(notice.id)}
+      >
+        <svg aria-hidden="true" className="h-4 w-4" viewBox="0 0 20 20" fill="currentColor">
+          <path d="M5.3 4.3a1 1 0 0 0-1.4 1.4L8.2 10l-4.3 4.3a1 1 0 1 0 1.4 1.4l4.3-4.3 4.3 4.3a1 1 0 0 0 1.4-1.4L11 10l4.3-4.3a1 1 0 0 0-1.4-1.4L9.6 8.6 5.3 4.3Z" />
+        </svg>
+      </button>
+    </div>
+  );
+}
+
+export function NoticeCenter({ notices, onDismiss, aboveUndo = false }: {
+  notices: SidecarNotice[];
+  onDismiss: (id: string) => void;
+  aboveUndo?: boolean;
+}) {
+  if (notices.length === 0) return null;
+  return (
+    <section
+      aria-label="Website messages"
+      className={`pointer-events-none fixed left-3 right-3 z-[60] space-y-2 transition-[bottom] ${aboveUndo ? 'bottom-16' : 'bottom-3'}`}
+    >
+      {notices.slice(-3).reverse().map((notice) => (
+        <WebsiteNoticeToast key={notice.id} notice={notice} onDismiss={onDismiss} />
+      ))}
+    </section>
+  );
+}
+
 /**
  * Offers to reverse what just happened.
  *
@@ -501,7 +743,7 @@ export function UndoToast({ message, onUndo, onDismiss }: {
   onDismiss: () => void;
 }) {
   useEffect(() => {
-    const timer = setTimeout(onDismiss, 8000);
+    const timer = setTimeout(onDismiss, 4000);
     return () => clearTimeout(timer);
   }, [message, onDismiss]);
 
@@ -546,6 +788,13 @@ const EM_DASH = '\u2014';
 const PROMPT_FOR_MISSING: Record<string, string> = {
   monthlyRent: 'Enter expected rent below to see returns',
   arv: 'Enter an after-repair value below to see the numbers'
+};
+
+const RENT_SOURCE_LABELS: Record<RentValueSource, string> = {
+  unset: 'Rent not set',
+  estimate: 'Using captured estimate',
+  'comp-average': 'Using comp average',
+  manual: 'Manual rent'
 };
 
 /** The same thing at tile width, where there is room for two words. */
@@ -665,84 +914,131 @@ function ModePicker({ house, globalParams, overrides, onPick }: {
 }
 
 /**
- * The list beneath a comp dot track: a summary line ("3 comps · median $2,150", with a
- * one-click "Use median" -- probably what half of users actually want) and one row per
- * comp with a link to the listing and a way to remove it. Shared between rent and sold
- * comps, which differ only in the amount's suffix. See docs/comp-workflow.md §4.
+ * The list beneath a comp dot track: a suggested statistic, a one-click way to adopt it,
+ * and one row per comp that can be selected as the exact value. Separate link and remove
+ * controls keep navigation/removal distinct from selection. Rent comps use the arithmetic
+ * average; sale comps retain their median. See docs/comp-workflow.md §4.
  */
-function CompSummary({ comps, onPick, onRemove }: {
+function CompSummary({ comps, onPick, onRemove, defaultStatistic = 'median' }: {
   comps: Comp[];
   onPick: (amount: number) => void;
   onRemove: (comp: Comp) => void;
+  defaultStatistic?: 'average' | 'median';
 }) {
+  const [expanded, setExpanded] = useState(false);
+  const listId = useId();
   if (comps.length === 0) return null;
 
   const amounts = [...comps.map((c) => c.amount)].sort((a, b) => a - b);
   const mid = Math.floor(amounts.length / 2);
   const median = amounts.length % 2 === 1 ? amounts[mid] : (amounts[mid - 1] + amounts[mid]) / 2;
+  const average = averageRent(amounts) ?? 0;
+  const suggested = defaultStatistic === 'average' ? average : Math.round(median);
   // High to low: the number someone's about to click a dot for is usually the one
   // they're eyeballing against the top of the list, not buried under the cheapest unit.
   const sorted = [...comps].sort((a, b) => b.amount - a.amount);
 
   return (
     <div className="mt-1 space-y-1.5" data-testid="comp-list">
-      <p className="text-xs text-gray-400 dark:text-gray-500">
-        {comps.length} comp{comps.length === 1 ? '' : 's'} · median ${Math.round(median).toLocaleString()}
+      <div className="flex items-center justify-between gap-2 text-xs text-gray-500 dark:text-gray-400">
         <button
           type="button"
-          className="ml-2 text-blue-600 dark:text-blue-400 hover:underline"
-          onClick={() => onPick(Math.round(median))}
+          aria-expanded={expanded}
+          aria-controls={listId}
+          className="flex min-w-0 items-center gap-1 rounded py-0.5 hover:text-gray-700 dark:hover:text-gray-200"
+          onClick={() => setExpanded((current) => !current)}
         >
-          Use median
+          <svg
+            aria-hidden="true"
+            className={`h-3 w-3 shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`}
+            viewBox="0 0 20 20"
+            fill="currentColor"
+          >
+            <path fillRule="evenodd" d="M7.21 4.23a.75.75 0 0 1 1.06-.02l5.25 5a.75.75 0 0 1 0 1.08l-5.25 5a.75.75 0 1 1-1.04-1.08L11.91 9.75 7.23 5.29a.75.75 0 0 1-.02-1.06Z" clipRule="evenodd" />
+          </svg>
+          <span>{comps.length} comp{comps.length === 1 ? '' : 's'} · {defaultStatistic} ${suggested.toLocaleString()}</span>
         </button>
-      </p>
-      {sorted.map((comp) => (
-        <div key={compKey(comp)} className="flex items-center justify-between gap-2 text-xs">
-          <a
-            href={comp.url}
-            target="_blank"
-            rel="noreferrer"
-            className="text-blue-600 dark:text-blue-400 truncate min-w-0 hover:underline"
-          >
-            {comp.address}
-          </a>
-          <span className="text-gray-500 dark:text-gray-400 shrink-0 tabular-nums">
-            ${comp.amount.toLocaleString()}{comp.kind === 'rent' ? '/mo' : ''}
-            {comp.amountLabel === 'list' ? ' (active list)' : ''}
-            {comp.amountLabel === 'last-list' ? ' (last list)' : ''}
-            {comp.amountLabel === 'sold' ? ' (sold)' : ''}
-          </span>
-          <button
-            type="button"
-            aria-label={`Remove comp ${comp.address}`}
-            className="text-red-500 hover:text-red-600 shrink-0"
-            onClick={() => onRemove(comp)}
-          >
-            ✕
-          </button>
+        <button
+          type="button"
+          className="shrink-0 text-blue-600 hover:underline dark:text-blue-400"
+          onClick={() => onPick(suggested)}
+        >
+          Use {defaultStatistic}
+        </button>
+      </div>
+      {expanded && (
+        <div id={listId} className="space-y-1" data-testid="comp-list-rows">
+          {sorted.map((comp) => (
+            <div key={compKey(comp)} className="flex items-center justify-between gap-2 text-xs">
+              <button
+                type="button"
+                className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded px-1 py-1 text-left text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-800"
+                aria-label={`Use comp ${comp.address} at $${comp.amount.toLocaleString()}${comp.kind === 'rent' ? ' per month' : ''}`}
+                title={comp.kind === 'rent' ? 'Use this comp as the selected rent' : 'Use this comp as the selected value'}
+                onClick={() => onPick(comp.amount)}
+              >
+                <span className="truncate text-purple-600 dark:text-purple-400">{comp.address}</span>
+                <span className="shrink-0 tabular-nums">
+                  ${comp.amount.toLocaleString()}{comp.kind === 'rent' ? '/mo' : ''}
+                  {comp.amountLabel === 'list' ? ' (active list)' : ''}
+                  {comp.amountLabel === 'last-list' ? ' (last list)' : ''}
+                  {comp.amountLabel === 'sold' ? ' (sold)' : ''}
+                </span>
+              </button>
+              <div className="flex shrink-0 items-center">
+                {compListingLinks(comp).map((link: NonNullable<Comp['listingLinks']>[number]) => (
+                  <a
+                    key={`${link.source}:${link.url}`}
+                    href={link.url}
+                    target="_blank"
+                    rel="noreferrer"
+                    aria-label={`Open comp listing ${comp.address} on ${SITE_NAMES[link.source]}`}
+                    title={`Open on ${SITE_NAMES[link.source]}`}
+                    className="inline-flex items-center gap-0.5 rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-gray-800 dark:hover:text-gray-200"
+                  >
+                    <span className="text-[9px] font-semibold uppercase">{link.source[0]}</span>
+                    <svg xmlns="http://www.w3.org/2000/svg" className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+                    </svg>
+                  </a>
+                ))}
+              </div>
+              <button
+                type="button"
+                aria-label={`Remove comp ${comp.address}`}
+                title="Remove comp"
+                className="shrink-0 rounded p-1 text-red-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950"
+                onClick={() => onRemove(comp)}
+              >
+                ✕
+              </button>
+            </div>
+          ))}
         </div>
-      ))}
+      )}
     </div>
   );
 }
 
 /** Source picker for a comp hunt. Sessions are attached to the subject house, not the
  * search provider, so any supported site can contribute comps to the same card. */
-function CompSearchLinks({ kind, subjectSource, onStart }: {
+function CompSearchLinks({ kind, subjectSource, onStart, contextLabel, testIdSuffix = '' }: {
   kind: 'rent' | 'sold';
   subjectSource: CompSearchSource;
   onStart: (source: CompSearchSource) => void;
+  contextLabel?: string;
+  testIdSuffix?: string;
 }) {
   const label = kind === 'rent' ? 'rent' : 'sale';
   return (
-    <div className="flex items-center gap-2 text-xs" aria-label={`Find ${label} comps on a site`}>
+    <div className="flex flex-wrap items-center gap-2 text-xs" aria-label={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on a site`}>
       {COMP_SEARCH_SOURCES.map((source) => (
         <button
           key={source.id}
           type="button"
-          title={`Find ${label} comps on ${source.label}`}
-          aria-label={`Find ${label} comps on ${source.label}`}
-          data-testid={`find-${label}-comps-${source.id}`}
+          title={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on ${source.label}`}
+          aria-label={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on ${source.label}`}
+          data-testid={`find-${label}-comps-${source.id}${testIdSuffix}`}
           className={`${source.className} hover:underline ${source.id === subjectSource ? 'font-semibold underline underline-offset-2' : ''}`}
           onClick={() => onStart(source.id)}
         >
@@ -764,6 +1060,7 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
   highlighted?: boolean
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
+  const mapLocationAvailable = houseHasMapCoordinates(house);
   useEffect(() => {
     if (highlighted) cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlighted]);
@@ -771,16 +1068,90 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
   const [openSection, setOpenSection] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(true);
   const [predictedRent, setPredictedRent] = useState<RentEstimate | null>(house.rentEstimate ?? null);
+  const [unitRent, setUnitRent] = useState<UnitRentConfig | null>(house.localParams?.unitRent ?? null);
+  const [editingUnitMix, setEditingUnitMix] = useState(false);
+  const [metricEditorOpen, setMetricEditorOpen] = useState(false);
+  const [localCardMetrics, setLocalCardMetrics] = useState<Partial<Record<ModeId, MetricKey[]>>>(
+    house.localParams?.cardMetrics ?? {}
+  );
+  const [localDownPaymentMode, setLocalDownPaymentMode] = useState<DownPaymentMode | null>(
+    house.localParams?.downPaymentMode
+      ?? (typeof house.localParams?.percentDown === 'number' ? 'percent' : null)
+  );
+  const [localDownPaymentDollars, setLocalDownPaymentDollars] = useState<number | null>(
+    house.localParams?.downPaymentDollars ?? null
+  );
+  const [rentValueSource, setRentValueSource] = useState<RentValueSource>(() =>
+    migrateRentValueSource(house.localParams?.sliderValue, house.localParams?.rentValueSource)
+  );
+  const rentValueSourceRef = useRef(rentValueSource);
+  const rentValueSourcePersistedRef = useRef(house.localParams?.rentValueSource !== undefined);
+  const adoptedUnitRentRev = useRef(house.rev ?? 0);
 
-  const { params, setParam, commit } = useHouseParams(house);
+  const { params, setParam, setParamLocally, setExtraLocalParam, commit } = useHouseParams(house);
   const at = (key: ParamKey) => params[key] ?? null;
-  const sliderValue = at('monthlyRent') ?? 0;
+  const unitRentEnabled = Boolean(unitRent?.enabled && unitRent.groups.length > 0);
+  const sliderValue = unitRentEnabled ? grossUnitRent(unitRent?.groups ?? []) : at('monthlyRent') ?? 0;
   const localPrice = at('price');
 
+  const setPropertyRent = useCallback((
+    value: number | null,
+    source: RentValueSource,
+    commitNow = source !== 'manual'
+  ) => {
+    setParam('monthlyRent', value ?? 0);
+    const sourceChanged = rentValueSourceRef.current !== source;
+    rentValueSourceRef.current = source;
+    setRentValueSource(source);
+    if (source !== 'manual' || sourceChanged || !rentValueSourcePersistedRef.current) {
+      rentValueSourcePersistedRef.current = true;
+      setExtraLocalParam('rentValueSource', source);
+    }
+    if (commitNow) void commit();
+  }, [commit, setExtraLocalParam, setParam]);
+
+  // Comp writes intentionally do not bump `rev`; ignoring same-revision prop refreshes keeps
+  // a comp captured in another tab from replacing a per-unit rent being typed in this one.
+  useEffect(() => {
+    const incomingRev = house.rev ?? 0;
+    if (incomingRev <= adoptedUnitRentRev.current) return;
+    adoptedUnitRentRev.current = incomingRev;
+    if (house.lastWriter === 'unit-rents') return;
+    setUnitRent(house.localParams?.unitRent ?? null);
+  }, [house]);
+
+  useEffect(() => {
+    const incoming = migrateRentValueSource(
+      house.localParams?.sliderValue,
+      house.localParams?.rentValueSource
+    );
+    rentValueSourceRef.current = incoming;
+    rentValueSourcePersistedRef.current = house.localParams?.rentValueSource !== undefined;
+    setRentValueSource(incoming);
+  }, [house.rev, house.localParams?.rentValueSource, house.localParams?.sliderValue]);
+
+  useEffect(() => {
+    setLocalCardMetrics(house.localParams?.cardMetrics ?? {});
+  }, [house.rev, house.localParams?.cardMetrics]);
+
+  useEffect(() => {
+    setLocalDownPaymentMode(house.localParams?.downPaymentMode
+      ?? (typeof house.localParams?.percentDown === 'number' ? 'percent' : null));
+    setLocalDownPaymentDollars(house.localParams?.downPaymentDollars ?? null);
+  }, [house.rev, house.localParams?.downPaymentMode, house.localParams?.downPaymentDollars, house.localParams?.percentDown]);
+
   const dollarFormat = (v: number) => `$${v.toLocaleString()}`;
+  const downPaymentDollarBuffer = useNumericTextBuffer(
+    localDownPaymentDollars,
+    (value) => {
+      setLocalDownPaymentDollars(value);
+      setExtraLocalParam('downPaymentDollars', value);
+    },
+    { min: 0, max: localPrice ?? parseMoney(house.price) ?? undefined, format: dollarFormat, onCommit: commit }
+  );
   const rentBuffer = useNumericTextBuffer(
     sliderValue === 0 ? null : sliderValue,
-    (value) => setParam('monthlyRent', value ?? 0),
+    (value) => setPropertyRent(value, 'manual'),
     { min: 0, format: dollarFormat, onCommit: commit }
   );
 
@@ -797,14 +1168,16 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
 
   useEffect(() => {
     setPredictedRent(house.rentEstimate ?? null);
-    if (house.rentEstimate && sliderValue === 0) {
-      setParam('monthlyRent', house.rentEstimate.mid);
-    }
-  }, [house.rentEstimate, sliderValue, setParam]);
+  }, [house.rentEstimate]);
 
   const mode = resolveMode(house.localParams?.mode ?? null, globalParams.mode).value;
 
-  const overrides: ModeOverrides = params;
+  const overrides: ModeOverrides = {
+    ...params,
+    monthlyRent: sliderValue,
+    downPaymentMode: localDownPaymentMode,
+    downPaymentDollars: localDownPaymentDollars
+  };
 
   const result = useMemo(
     () => MODES[mode].analyze({
@@ -867,6 +1240,39 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
     : null;
   const analysisReason = result.ok ? null : result.reason;
   const missing = missingRequirement(mode, overrides);
+  const resolvedDownPaymentMode = localDownPaymentMode ?? globalParams.downPaymentMode;
+  const downPaymentIsOverridden = localDownPaymentMode !== null
+    || (resolvedDownPaymentMode === 'dollars'
+      ? localDownPaymentDollars !== null
+      : at('percentDown') !== null);
+
+  const changeDownPaymentMode = (next: DownPaymentMode) => {
+    if (next === resolvedDownPaymentMode) return;
+    const price = analysis?.params.price ?? localPrice ?? parseMoney(house.price) ?? 0;
+    const currentAmount = analysis?.params.downPayment ?? (resolvedDownPaymentMode === 'dollars'
+      ? (localDownPaymentDollars ?? globalParams.downPaymentDollars)
+      : price * (at('percentDown') ?? globalParams.percentDown) / 100);
+
+    setLocalDownPaymentMode(next);
+    setExtraLocalParam('downPaymentMode', next);
+    if (next === 'dollars') {
+      const dollars = Math.min(Math.max(currentAmount, 0), price || currentAmount);
+      setLocalDownPaymentDollars(dollars);
+      setExtraLocalParam('downPaymentDollars', dollars);
+    } else {
+      setParam('percentDown', price > 0 ? Math.min((currentAmount / price) * 100, 100) : 0);
+    }
+    void commit();
+  };
+
+  const resetDownPayment = () => {
+    setLocalDownPaymentMode(null);
+    setLocalDownPaymentDollars(null);
+    setExtraLocalParam('downPaymentMode', null);
+    setExtraLocalParam('downPaymentDollars', null);
+    setParam('percentDown', null);
+    void commit();
+  };
 
   const pickMode = async (next: ModeId | null) => {
     await commit();
@@ -887,7 +1293,38 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
       console.error('Error changing strategy:', error);
     }
   };
-  const cardMetrics = useMemo(() => cardMetricsFor(globalParams, mode), [globalParams, mode]);
+  const globalCardMetrics = useMemo(() => cardMetricsFor(globalParams, mode), [globalParams, mode]);
+  const customCardMetrics = localCardMetrics[mode];
+  const cardMetrics = useMemo(() => customCardMetrics
+    ? resolveCardMetrics(
+      customCardMetrics,
+      MODES[mode].metrics.map((metric) => metric.key),
+      globalCardMetrics
+    )
+    : globalCardMetrics, [customCardMetrics, globalCardMetrics, mode]);
+  const hasCustomCardMetrics = Array.isArray(customCardMetrics);
+
+  const persistCardMetrics = async (next: Partial<Record<ModeId, MetricKey[]>>) => {
+    const previous = localCardMetrics;
+    setLocalCardMetrics(next);
+    await commit();
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'updateLocalParams',
+        propertyID: house.propertyID,
+        source: house.source,
+        writer: 'card-metrics',
+        localParams: { cardMetrics: next }
+      });
+      if (response && response.ok === false) {
+        setLocalCardMetrics(previous);
+        console.error('Could not save card metrics:', response.reason);
+      }
+    } catch (error) {
+      setLocalCardMetrics(previous);
+      console.error('Error saving card metrics:', error);
+    }
+  };
   const metricDefs = useMemo(() => {
     const byKey = new Map(MODES[mode].metrics.map((metric) => [metric.key, metric]));
     return cardMetrics.map((key) => byKey.get(key)!).filter(Boolean);
@@ -906,17 +1343,36 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
     ? 'Primary metric is not ready'
     : `${primaryMetric?.longLabel ?? 'Primary metric'} is ${primaryTone}`;
 
-  const rentComps = useMemo(() => (house.comps ?? []).filter((c) => c.kind === 'rent'), [house.comps]);
-  const soldComps = useMemo(() => (house.comps ?? []).filter((c) => c.kind === 'sold'), [house.comps]);
-  const soldBounds = useMemo(() => {
-    if (soldComps.length === 0) return { min: 0, max: 1 };
-    const amounts = soldComps.map((c) => c.amount);
-    return { min: Math.round(Math.min(...amounts) * 0.9), max: Math.round(Math.max(...amounts) * 1.1) };
-  }, [soldComps]);
+  const dedupedComps = useMemo(() => mergeDuplicateComps(house.comps ?? []) as Comp[], [house.comps]);
+  const rentComps = useMemo(
+    () => dedupedComps.filter((c) => c.kind === 'rent' && !c.unitGroupId),
+    [dedupedComps]
+  );
+  useEffect(() => {
+    if (unitRentEnabled) return;
+    const resolved = resolveRentValue({
+      value: params.monthlyRent,
+      source: rentValueSourceRef.current,
+      compAmounts: rentComps.map((comp) => comp.amount),
+      estimate: predictedRent?.mid
+    });
+    if (resolved.value === (Number(params.monthlyRent) || 0)
+      && resolved.source === rentValueSourceRef.current) return;
+    setPropertyRent(resolved.value, resolved.source);
+  }, [params.monthlyRent, predictedRent?.mid, rentComps, setPropertyRent, unitRentEnabled]);
+  const soldComps = useMemo(() => dedupedComps.filter((c) => c.kind === 'sold'), [dedupedComps]);
+  const soldBounds = useMemo(() => evidenceRangeBounds(
+    [Number(params.arv) || 0, ...soldComps.map((comp) => comp.amount)],
+    { increment: 5000, fallbackMax: 500000 }
+  ), [params.arv, soldComps]);
 
-  const findCompsForHouse = async (kind: 'rent' | 'sold', searchSource: CompSearchSource = house.source ?? 'redfin') => {
+  const findCompsForHouse = async (
+    kind: 'rent' | 'sold',
+    searchSource: CompSearchSource = house.source ?? 'redfin',
+    unitGroupId?: string
+  ) => {
     const response = await chrome.runtime.sendMessage({
-      action: 'startCompSession', targetKey: houseKey(house), kind, searchSource
+      action: 'startCompSession', targetKey: houseKey(house), kind, searchSource, unitGroupId
     });
     if (response && response.ok === false) {
       console.error('Could not start comp session:', response.reason);
@@ -924,34 +1380,155 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
   };
 
   const removeComp = (comp: Comp) => {
-    chrome.runtime.sendMessage({ action: 'removeComp', targetKey: houseKey(house), compKey: compKey(comp) });
+    const matchingKeys = (house.comps ?? [])
+      .filter((candidate) => compKey(candidate) === compKey(comp) || samePhysicalComp(candidate, comp))
+      .map(compKey);
+    chrome.runtime.sendMessage({
+      action: 'removeComp',
+      targetKey: houseKey(house),
+      compKeys: matchingKeys.length > 0 ? matchingKeys : [compKey(comp)]
+    });
   };
 
-  const getRentBounds = () => {
-    const price = analysis?.params.price ?? localPrice ?? parseMoney(house.price);
-    if (!price || price <= 0) return { min: 0, max: 10000 };
+  const persistUnitRent = useCallback(async (next: UnitRentConfig, closeEditor = true) => {
+    const previous = unitRent;
+    const nextRent = next.enabled
+      ? grossUnitRent(next.groups)
+      : Number(next.singleRent ?? params.monthlyRent) || 0;
+    // The unit-rents message below owns both fields atomically. Scheduling a separate
+    // card-parameter write here lets its earlier storage echo temporarily restore the
+    // still-enabled unit config, making Single Rent appear to require two clicks.
+    if (!next.enabled) setParamLocally('monthlyRent', nextRent);
+    setUnitRent(next);
+    if (closeEditor) setEditingUnitMix(false);
+    await commit();
+    try {
+      const response = await chrome.runtime.sendMessage({
+        action: 'updateLocalParams',
+        propertyID: house.propertyID,
+        source: house.source,
+        writer: 'unit-rents',
+        localParams: { unitRent: next, sliderValue: nextRent }
+      });
+      if (response && response.ok === false) {
+        setUnitRent(previous);
+        console.error('Could not save unit rents:', response.reason);
+      }
+    } catch (error) {
+      setUnitRent(previous);
+      console.error('Error saving unit rents:', error);
+    }
+  }, [commit, house.propertyID, house.source, params.monthlyRent, setParamLocally, unitRent]);
 
-    const observedUpper = Math.max(
-      Number(predictedRent?.max) || 0,
-      Number(predictedRent?.iqrhigh) || 0,
-      Number(sliderValue) || 0,
-      rental?.breakEvenRent ?? 0,
-      // Widens exactly like an entered rent already does below -- a comp's number must
-      // always be representable on the track the user clicks it from.
-      ...rentComps.map((c) => c.amount)
-    );
-
-    const baseMin = Math.round(price * 0.001);
-    const baseMax = Math.round(price * 0.01);
-    const adaptiveMax = Math.round(observedUpper * 1.15); // keep headroom above useful values
-
-    // Both ends widen to include an entered rent, so the slider and chart can always
-    // represent whatever the user actually typed rather than clipping it.
-    return {
-      min: sliderValue > 0 ? Math.min(baseMin, sliderValue) : baseMin,
-      max: Math.max(baseMax, adaptiveMax)
+  const updateUnitGroupRent = (groupId: string, monthlyRent: number) => {
+    if (!unitRent) return;
+    const next = {
+      ...unitRent,
+      groups: unitRent.groups.map((group) => group.id === groupId
+        ? { ...group, monthlyRent, rentValueSource: 'manual' as const }
+        : group)
     };
+    void persistUnitRent(next, false);
   };
+
+  useEffect(() => {
+    if (!unitRentEnabled || !unitRent) return;
+    let changed = false;
+    const groups = unitRent.groups.map((group) => {
+      const source = migrateRentValueSource(group.monthlyRent, group.rentValueSource);
+      const compAmounts = (house.comps ?? [])
+        .filter((comp) => comp.kind === 'rent' && comp.unitGroupId === group.id)
+        .map((comp) => comp.amount);
+      const resolved = resolveRentValue({
+        value: group.monthlyRent,
+        source,
+        compAmounts
+      });
+      const monthlyRent = resolved.source === 'unset' ? null : resolved.value;
+      if (monthlyRent === group.monthlyRent && resolved.source === group.rentValueSource) return group;
+      changed = true;
+      return { ...group, monthlyRent, rentValueSource: resolved.source };
+    });
+    if (changed) void persistUnitRent({ ...unitRent, groups }, false);
+  }, [house.comps, persistUnitRent, unitRent, unitRentEnabled]);
+
+  const switchRentMode = (mode: 'single' | 'multi') => {
+    if (mode === 'single') {
+      // Multi-rent can be selected before a configuration exists, which opens a local
+      // draft. Returning to Single Rent should simply discard that unsaved draft; there
+      // is nothing to disable or persist yet. Requiring Save first traps the user in a
+      // workflow they already decided does not apply to this property.
+      if (!unitRentEnabled) {
+        setEditingUnitMix(false);
+        return;
+      }
+      if (unitRent) void persistUnitRent({ ...unitRent, enabled: false });
+      return;
+    }
+
+    if (unitRent?.groups.length && validateUnitMix(unitRent.groups, house.beds, house.baths).ready) {
+      void persistUnitRent({
+        ...unitRent,
+        enabled: true,
+        singleRent: Number(at('monthlyRent')) || 0
+      });
+    } else {
+      setEditingUnitMix(true);
+    }
+  };
+
+  const rentModeSelector = () => {
+    const showingMultiRent = unitRentEnabled || editingUnitMix;
+    const savedLayouts = unitRent?.groups.length ?? 0;
+    return (
+      <div className="space-y-1.5" data-testid="rent-mode-selector">
+        <div className="grid grid-cols-2 rounded-md bg-gray-100 p-0.5 dark:bg-gray-800" role="group" aria-label="Rent calculation mode">
+          <button
+            type="button"
+            data-testid="rent-mode-single"
+            aria-pressed={!showingMultiRent}
+            className={`rounded px-2 py-1.5 text-xs font-medium transition-colors ${!showingMultiRent
+              ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'}`}
+            onClick={() => switchRentMode('single')}
+          >
+            Single rent
+          </button>
+          <button
+            type="button"
+            data-testid="rent-mode-multi"
+            aria-pressed={showingMultiRent}
+            className={`rounded px-2 py-1.5 text-xs font-medium transition-colors ${showingMultiRent
+              ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+              : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'}`}
+            onClick={() => switchRentMode('multi')}
+          >
+            Multi-rent
+          </button>
+        </div>
+        <p className="text-[11px] leading-snug text-gray-400 dark:text-gray-500">
+          Switching keeps both rent setups{savedLayouts > 0 ? ` · ${savedLayouts} saved ${savedLayouts === 1 ? 'layout' : 'layouts'}` : ''}.
+        </p>
+      </div>
+    );
+  };
+
+  const unitRentBounds = (group: RentUnitGroup, comps: Comp[]) => {
+    return rentRangeBounds([
+      group.monthlyRent,
+      ...comps.map((comp) => comp.amount)
+    ]);
+  };
+
+  const getRentBounds = () => rentRangeBounds([
+    sliderValue,
+    predictedRent?.min,
+    predictedRent?.iqrlow,
+    predictedRent?.mid,
+    predictedRent?.iqrhigh,
+    predictedRent?.max,
+    ...rentComps.map((comp) => comp.amount)
+  ]);
 
   /** The collapsed row's right-hand figure. */
   const sectionSummary = (id: string): string => {
@@ -1003,11 +1580,12 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
               <CompSearchLinks kind="sold" subjectSource={house.source ?? 'redfin'} onStart={(source) => findCompsForHouse('sold', source)} />
             </div>
             {soldComps.length > 0 && (
-              <CompDots
+              <RentRangeControl
+                value={Number(at('arv')) || null}
                 comps={soldComps}
                 bounds={soldBounds}
-                onPick={(amount) => { setParam('arv', amount); commit(); }}
-                onRemove={removeComp}
+                valueKind="sale"
+                onChange={(amount) => { setParam('arv', amount); commit(); }}
               />
             )}
             <CompSummary
@@ -1024,10 +1602,139 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
   const renderDropdownContent = (type: 'rent' | 'expenses' | 'purchase') => {
     
     if (type === 'rent') {
+      if (editingUnitMix) {
+        return (
+          <div className="mt-4 space-y-4 border-l-2 border-gray-200 py-1 pl-4 dark:border-gray-600">
+            {rentModeSelector()}
+            <UnitMixEditor
+              initial={unitRent?.groups ?? []}
+              listingBeds={house.beds}
+              listingBaths={house.baths}
+              currentRent={Number(sliderValue) || 0}
+              onCancel={() => setEditingUnitMix(false)}
+              onSave={(groups) => { void persistUnitRent({
+                enabled: true,
+                groups,
+                singleRent: (unitRent?.singleRent ?? Number(at('monthlyRent'))) || 0
+              }); }}
+            />
+          </div>
+        );
+      }
+
+      if (unitRentEnabled && unitRent) {
+        const validation = validateUnitMix(unitRent.groups, house.beds, house.baths);
+        return (
+          <div className="mt-4 space-y-4 border-l-2 border-gray-200 py-1 pl-4 dark:border-gray-600" data-testid="unit-rent-groups">
+            {rentModeSelector()}
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Unit rents</p>
+                <p className={`mt-0.5 text-xs ${validation.beds.matches && validation.baths.matches
+                  ? 'text-emerald-600 dark:text-emerald-400'
+                  : 'text-amber-700 dark:text-amber-300'}`}>
+                  {validation.beds.matches && validation.baths.matches ? '✓ ' : '⚠ Listing totals differ · '}
+                  {validation.beds.actual} of {validation.beds.expected ?? '?'} beds · {validation.baths.actual} of {validation.baths.expected ?? '?'} baths
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="edit-unit-mix"
+                className="shrink-0 text-xs text-blue-600 hover:underline dark:text-blue-400"
+                onClick={() => setEditingUnitMix(true)}
+              >
+                Edit units
+              </button>
+            </div>
+
+            {unitRent.groups.map((group, index) => {
+              const groupLabel = rentUnitGroupLabel(group, index);
+              const groupComps = (house.comps ?? []).filter((comp) =>
+                comp.kind === 'rent' && comp.unitGroupId === group.id
+              );
+              const bounds = unitRentBounds(group, groupComps);
+              return (
+                <section key={group.id} className="space-y-2 border-t border-gray-200 pt-3 first:border-t-0 first:pt-0 dark:border-gray-700" data-testid={`unit-rent-group-${group.id}`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-gray-700 dark:text-gray-200">{groupLabel}</p>
+                      <p className="text-xs text-gray-400 dark:text-gray-500">
+                        {group.quantity} × {group.beds} bd / {group.baths} ba · {RENT_SOURCE_LABELS[
+                          migrateRentValueSource(group.monthlyRent, group.rentValueSource)
+                        ]}
+                      </p>
+                    </div>
+                    <label className="flex shrink-0 items-center gap-1 text-xs text-gray-500 dark:text-gray-400">
+                      $<input
+                        type="number"
+                        inputMode="decimal"
+                        min="0"
+                        step="25"
+                        aria-label={`${groupLabel} rent per unit`}
+                        data-testid={`unit-rent-field-${group.id}`}
+                        className="w-20 rounded border border-gray-300 bg-white p-1 text-right text-sm tabular-nums text-gray-700 dark:border-gray-600 dark:bg-gray-700 dark:text-gray-300"
+                        value={group.monthlyRent ?? ''}
+                        placeholder="Rent"
+                        onChange={(event) => {
+                          const parsed = event.target.value === '' ? null : Number(event.target.value);
+                          const monthlyRent = parsed === null || !Number.isFinite(parsed) ? null : Math.max(0, parsed);
+                          setUnitRent((current) => current ? {
+                            ...current,
+                            groups: current.groups.map((candidate) => candidate.id === group.id
+                              ? { ...candidate, monthlyRent, rentValueSource: 'manual' }
+                              : candidate)
+                          } : current);
+                        }}
+                        onBlur={() => {
+                          if (unitRent) void persistUnitRent(unitRent, false);
+                        }}
+                      />/mo
+                    </label>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-xs text-gray-400 dark:text-gray-500">Find comps</span>
+                    <CompSearchLinks
+                      kind="rent"
+                      subjectSource={house.source ?? 'redfin'}
+                      contextLabel={groupLabel}
+                      testIdSuffix={`-${group.id}`}
+                      onStart={(source) => findCompsForHouse('rent', source, group.id)}
+                    />
+                  </div>
+                  <RentRangeControl
+                    value={group.monthlyRent}
+                    comps={groupComps}
+                    bounds={bounds}
+                    ariaLabel={`${groupLabel} selected rent per unit`}
+                    onChange={(amount) => updateUnitGroupRent(group.id, amount)}
+                  />
+                  <CompSummary
+                    comps={groupComps}
+                    onPick={(amount) => updateUnitGroupRent(group.id, amount)}
+                    onRemove={removeComp}
+                    defaultStatistic="average"
+                  />
+                </section>
+              );
+            })}
+
+            <div className="border-t border-gray-200 pt-3 dark:border-gray-700">
+              <div>
+                <p className="text-xs text-gray-400 dark:text-gray-500">Gross monthly rent</p>
+                <p className="text-sm font-semibold tabular-nums text-gray-800 dark:text-gray-100" data-testid="gross-unit-rent">
+                  ${grossUnitRent(unitRent.groups).toLocaleString()}
+                </p>
+              </div>
+            </div>
+          </div>
+        );
+      }
+
       // Validate and normalize rent values to ensure they make logical sense
       const rawValues = {
         min: Number(predictedRent?.min) || 0,
-        max: Number(predictedRent?.max) || 10000,
+        max: Number(predictedRent?.max) || 0,
         mid: Number(predictedRent?.mid) || 0,
         iqrlow: Number(predictedRent?.iqrlow) || 0,
         iqrhigh: Number(predictedRent?.iqrhigh) || 0
@@ -1037,7 +1744,7 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
       // Monthly rent needed to break even (cash flow = 0)
       const profitabilityRent = rental?.breakEvenRent ?? null;
 
-      // Bounds fixed to 0.05% - 0.25% of home price
+      // Evidence-fit bounds shared by the slider and optional distribution chart.
       const chartBounds = getRentBounds();
       const clampToBounds = (value: number) => Math.min(chartBounds.max, Math.max(chartBounds.min, value));
       const clampedValues = {
@@ -1057,70 +1764,17 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
         clampedValues.max,
         chartBounds.max
       ])).sort((a, b) => a - b);
-      const boundedSliderValue = Math.min(
-        chartBounds.max,
-        Math.max(chartBounds.min, Number(sliderValue || predictedRent?.mid || chartBounds.min))
-      );
-      const sliderPercent = chartBounds.max === chartBounds.min
-        ? 0
-        : ((boundedSliderValue - chartBounds.min) / (chartBounds.max - chartBounds.min)) * 100;
-
       return (
         <div className="mt-4 pl-4 border-l-2 border-gray-200 dark:border-gray-600 relative pt-6 pb-2">
+          <div className="mb-7 space-y-1.5">
+            {rentModeSelector()}
+            <p className="text-[11px] text-gray-400 dark:text-gray-500" data-testid="rent-value-source">
+              {RENT_SOURCE_LABELS[rentValueSource]}
+            </p>
+          </div>
           {/* TODO(rent-model): rentError was surfaced here; see the note on the card body. */}
           {/* Container for both slider and chart with relative width */}
           <div className="w-full max-w-[600px]"> {/* Wider container that can grow */}
-            {/* Slider container */}
-            <div className="relative mb-8"> {/* Use margin-bottom instead of fixed heights */}
-              <output 
-                className="absolute -top-6 transform -translate-x-1/2 bg-blue-500 text-white px-2 py-1 rounded text-sm"
-                style={{ 
-                  left: `${sliderPercent}%`
-                }}
-              >
-                ${boundedSliderValue.toLocaleString()}
-              </output>
-              <input 
-                type="range" 
-                min={chartBounds.min}
-                max={chartBounds.max}
-                step="10"
-                value={boundedSliderValue}
-                className="w-full h-2 bg-gray-200 rounded-lg appearance-none cursor-pointer
-                  [&::-webkit-slider-thumb]:appearance-none
-                  [&::-webkit-slider-thumb]:w-5 
-                  [&::-webkit-slider-thumb]:h-5
-                  [&::-webkit-slider-thumb]:rounded-full
-                  [&::-webkit-slider-thumb]:bg-blue-500
-                  [&::-webkit-slider-thumb]:cursor-pointer
-                  [&::-webkit-slider-thumb]:border-2
-                  [&::-webkit-slider-thumb]:border-white
-                  [&::-webkit-slider-thumb]:shadow-md
-                  [&::-webkit-slider-thumb]:hover:bg-blue-600
-                  [&::-webkit-slider-thumb]:transition-colors
-                  
-                  [&::-moz-range-thumb]:appearance-none
-                  [&::-moz-range-thumb]:w-5
-                  [&::-moz-range-thumb]:h-5
-                  [&::-moz-range-thumb]:rounded-full
-                  [&::-moz-range-thumb]:bg-blue-500
-                  [&::-moz-range-thumb]:cursor-pointer
-                  [&::-moz-range-thumb]:border-2
-                  [&::-moz-range-thumb]:border-white
-                  [&::-moz-range-thumb]:shadow-md
-                  [&::-moz-range-thumb]:hover:bg-blue-600
-                  [&::-moz-range-thumb]:transition-colors"
-                onChange={(e) => {
-                  const value = parseInt(e.currentTarget.value);
-                  const clamped = Math.min(chartBounds.max, Math.max(chartBounds.min, value || chartBounds.min));
-                  setParam('monthlyRent', clamped);
-                }}
-              />
-            </div>
-
-            {/* Rent comps: dots on the same [chartBounds.min, chartBounds.max] scale as the
-                slider above -- see CompDots.tsx for why they're a separate track rather than
-                overlaid on the <input> itself. */}
             <div className="mb-4">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
@@ -1128,16 +1782,17 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
                 </span>
                 <CompSearchLinks kind="rent" subjectSource={house.source ?? 'redfin'} onStart={(source) => findCompsForHouse('rent', source)} />
               </div>
-              <CompDots
+              <RentRangeControl
+                value={Number(sliderValue) || null}
                 comps={rentComps}
                 bounds={chartBounds}
-                onPick={(amount) => { setParam('monthlyRent', amount); commit(); }}
-                onRemove={removeComp}
+                onChange={(amount) => setPropertyRent(amount, 'manual')}
               />
               <CompSummary
                 comps={rentComps}
-                onPick={(amount) => { setParam('monthlyRent', amount); commit(); }}
+                onPick={(amount) => setPropertyRent(amount, 'manual', true)}
                 onRemove={removeComp}
+                defaultStatistic="average"
               />
             </div>
 
@@ -1257,8 +1912,72 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
           testId="purchase-price-field"
           placeholder={displayPrice(house.price)}
         />
-        <ParamField paramKey="percentDown" value={at('percentDown')} globals={globalParams}
+        <div className="space-y-2 rounded-md border border-gray-200 p-2.5 dark:border-gray-700" data-testid="down-payment-control">
+          <div className="flex items-center justify-between gap-2">
+            <span className="flex items-center gap-2 text-sm text-gray-600 dark:text-gray-300">
+              <span
+                title={downPaymentIsOverridden ? 'Overridden for this house' : 'Inherited from global defaults'}
+                className={`h-1.5 w-1.5 rounded-full ${downPaymentIsOverridden ? 'bg-blue-500' : 'bg-gray-300 dark:bg-gray-600'}`}
+              />
+              Down payment
+            </span>
+            <div className="flex rounded bg-gray-100 p-0.5 dark:bg-gray-900" role="group" aria-label="Down payment input mode">
+              {(['percent', 'dollars'] as DownPaymentMode[]).map((inputMode) => (
+                <button
+                  key={inputMode}
+                  type="button"
+                  data-testid={`down-payment-mode-${inputMode}`}
+                  aria-pressed={resolvedDownPaymentMode === inputMode}
+                  className={`min-w-8 rounded px-2 py-1 text-xs font-medium ${resolvedDownPaymentMode === inputMode
+                    ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+                    : 'text-gray-500 dark:text-gray-400'}`}
+                  onClick={() => changeDownPaymentMode(inputMode)}
+                >
+                  {inputMode === 'percent' ? '%' : '$'}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {resolvedDownPaymentMode === 'percent' ? (
+            <ParamField paramKey="percentDown" value={at('percentDown')} globals={globalParams}
               onChange={(v) => setParam('percentDown', v)} onCommit={commit} />
+          ) : (
+            <div className="flex items-center gap-2">
+              <label className="flex-1 text-sm text-gray-600 dark:text-gray-300" htmlFor={`down-payment-dollars-${houseKey(house)}`}>
+                Cash amount
+              </label>
+              <input
+                id={`down-payment-dollars-${houseKey(house)}`}
+                data-testid="down-payment-dollars"
+                type="text"
+                inputMode="decimal"
+                className={`w-28 rounded border p-1 text-right text-sm text-gray-700 dark:bg-gray-700 dark:text-gray-300 ${localDownPaymentDollars !== null
+                  ? 'border-blue-400 dark:border-blue-500'
+                  : 'border-gray-300 dark:border-gray-600'}`}
+                placeholder={`$${globalParams.downPaymentDollars.toLocaleString()}`}
+                value={downPaymentDollarBuffer.text}
+                onChange={(event) => downPaymentDollarBuffer.handleInput(event.target.value)}
+                onBlur={downPaymentDollarBuffer.handleBlur}
+              />
+            </div>
+          )}
+
+          {analysis && (
+            <div className="grid grid-cols-3 gap-2 border-t border-gray-100 pt-2 text-[11px] dark:border-gray-700">
+              <div><span className="block text-gray-400">Actual down</span><span className="tabular-nums text-gray-700 dark:text-gray-200">${Math.round(analysis.params.downPayment).toLocaleString()} · {analysis.params.effectiveDownPaymentPercent.toFixed(1)}%</span></div>
+              <div><span className="block text-gray-400">Loan</span><span className="tabular-nums text-gray-700 dark:text-gray-200">${Math.round(Math.max(analysis.params.price - analysis.params.downPayment, 0)).toLocaleString()}</span></div>
+              <div><span className="block text-gray-400">Monthly debt</span><span className="tabular-nums text-gray-700 dark:text-gray-200">${Math.round(result.ok && result.analysis.mode === 'rental'
+                ? result.analysis.detail.monthlyPrincipalAndInterest
+                : result.ok ? result.analysis.detail.monthlyInterest : 0).toLocaleString()}</span></div>
+            </div>
+          )}
+          {downPaymentIsOverridden && (
+            <button type="button" className="text-xs text-blue-600 hover:underline dark:text-blue-400" onClick={resetDownPayment}>
+              Use global down payment
+            </button>
+          )}
+        </div>
         <ParamField paramKey="interestRate" value={at('interestRate')} globals={globalParams}
               onChange={(v) => setParam('interestRate', v)} onCommit={commit} />
         <ParamField
@@ -1318,33 +2037,44 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
             {house.address || 'Address unavailable'}
           </span>
         </button>
-        <button
-          type="button"
-          aria-label={mapVisible
-            ? `Hide ${house.address || 'house'} from map`
-            : `Show ${house.address || 'house'} on map`}
-          aria-pressed={mapVisible}
-          title={mapVisible
-            ? 'Hide from map'
-            : house.latitude === null || house.longitude === null
-              ? 'Location unavailable for this saved house'
-              : 'Show on map'}
-          disabled={!mapVisible && (house.latitude === null || house.longitude === null)}
-          className={`rounded p-1.5 transition-colors disabled:cursor-not-allowed disabled:text-gray-300 ${
-            mapVisible
-              ? 'bg-pink-100 text-pink-600 ring-1 ring-pink-300 dark:bg-pink-950 dark:text-pink-300 dark:ring-pink-700'
-              : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:text-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-300'
-          }`}
-          onClick={() => onShowOnMap?.(house)}
+        <BoundedTooltip
+          disabled={mapLocationAvailable}
+          label="Location unavailable"
+          testId="map-location-tooltip"
+          content={<>Location unavailable. Try <strong>Enrich</strong> to capture it from {SITE_NAMES[house.source ?? 'redfin']}.</>}
         >
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 6.75 3 3v13.5l6 3.75 6-3.75 6 3.75V6.75L15 3 9 6.75Zm0 0v13.5M15 3v13.5" />
-          </svg>
-        </button>
+          <button
+            type="button"
+            aria-label={!mapLocationAvailable
+              ? `Location unavailable for ${house.address || 'house'}; enrich from ${SITE_NAMES[house.source ?? 'redfin']} to add coordinates`
+              : mapVisible
+              ? `Hide ${house.address || 'house'} from map`
+              : `Show ${house.address || 'house'} on map`}
+            aria-pressed={mapLocationAvailable && mapVisible}
+            aria-disabled={!mapLocationAvailable}
+            title={mapLocationAvailable ? (mapVisible ? 'Hide from map' : 'Show on map') : undefined}
+            className={`rounded p-1.5 transition-colors ${
+              !mapLocationAvailable
+                ? 'cursor-not-allowed bg-red-50 text-red-600 ring-1 ring-red-200 dark:bg-red-950 dark:text-red-400 dark:ring-red-800'
+                : mapVisible
+                ? 'bg-pink-100 text-pink-600 ring-1 ring-pink-300 dark:bg-pink-950 dark:text-pink-300 dark:ring-pink-700'
+                : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:text-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-300'
+            }`}
+            onClick={() => {
+              if (mapLocationAvailable) onShowOnMap?.(house);
+            }}
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 6.75 3 3v13.5l6 3.75 6-3.75 6 3.75V6.75L15 3 9 6.75Zm0 0v13.5M15 3v13.5" />
+            </svg>
+          </button>
+        </BoundedTooltip>
         <button
           type="button"
           aria-label={`Enrich ${house.address || 'house'} from ${SITE_NAMES[house.source ?? 'redfin']}`}
-          title={house.details?.enrichedAt
+          title={!mapLocationAvailable
+            ? `Open ${SITE_NAMES[house.source ?? 'redfin']} to enrich this house and capture its map location`
+            : house.details?.enrichedAt
             ? `Refresh enrichment from ${SITE_NAMES[house.source ?? 'redfin']} (last updated ${new Date(house.details.enrichedAt).toLocaleString()})`
             : `Open ${SITE_NAMES[house.source ?? 'redfin']} and enrich this house`}
           className={`rounded p-1.5 transition-colors ${
@@ -1457,11 +2187,59 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
                 <StatChip
                   key={metric.key}
                   label={metric.label}
+                  longLabel={metric.longLabel}
+                  formula={metric.formula}
+                  formulaNote={metric.formulaNote}
                   testId={metric.testId}
                   value={metric.format(analysis)}
                   tone={metric.tone(analysis)}
                 />
               ))}
+            </div>
+          )}
+          <div className="mt-1.5 flex justify-end">
+            <button
+              type="button"
+              data-testid="toggle-card-metrics"
+              aria-expanded={metricEditorOpen}
+              className={`text-[11px] hover:underline ${hasCustomCardMetrics
+                ? 'font-medium text-violet-600 dark:text-violet-400'
+                : 'text-gray-400 dark:text-gray-500'}`}
+              onClick={() => setMetricEditorOpen((open) => !open)}
+            >
+              {hasCustomCardMetrics ? 'Custom metrics' : 'Card metrics'}
+            </button>
+          </div>
+          {metricEditorOpen && (
+            <div data-testid="card-metric-editor" className="mt-2 rounded-md border border-gray-200 bg-gray-50 p-2.5 text-left dark:border-gray-700 dark:bg-gray-800">
+              <div className="mb-2 flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-gray-600 dark:text-gray-300">
+                  Metrics for this {MODES[mode].label.toLowerCase()}
+                </span>
+                <span className="text-[10px] uppercase tracking-wide text-gray-400 dark:text-gray-500">
+                  {hasCustomCardMetrics ? 'Custom' : 'Using global'}
+                </span>
+              </div>
+              <MetricSelects
+                mode={mode}
+                selected={cardMetrics}
+                idPrefix={`house-${house.propertyID}-metric-`}
+                ariaPrefix="This card metric"
+                onChange={(next) => { void persistCardMetrics({ ...localCardMetrics, [mode]: next }); }}
+              />
+              {hasCustomCardMetrics && (
+                <button
+                  type="button"
+                  className="mt-2 text-xs text-blue-600 hover:underline dark:text-blue-400"
+                  onClick={() => {
+                    const next = { ...localCardMetrics };
+                    delete next[mode];
+                    void persistCardMetrics(next);
+                  }}
+                >
+                  Use global metrics
+                </button>
+              )}
             </div>
           )}
           {/*
@@ -1488,7 +2266,9 @@ export function HouseCard({ house, globalParams, onRemoved, onModeChanged, onSho
                 <span className="text-xs text-gray-500 dark:text-gray-400 font-medium w-20 shrink-0">{section.label}</span>
                 {/* Rent is the one summary that is also an input -- it is the number people
                     change most, and burying it one click down was the old card's worst tax. */}
-                {section.id === 'rent' ? (
+                {section.id === 'rent' && unitRentEnabled ? (
+                  <ReadOnlyRowValue value={`$${Number(sliderValue).toLocaleString()} · ${unitRent?.groups.reduce((total, group) => total + group.quantity, 0) ?? 0} units`} />
+                ) : section.id === 'rent' ? (
                   <input
                     type="text"
                     inputMode="decimal"
@@ -1598,11 +2378,13 @@ export function sortHouses(houses: House[], order: SortOrder, globalParams: Glob
     .map((entry) => entry.house);
 }
 
-function SidePanel() {
+function InvestorSidecarPanel() {
   const [houses, setHouses] = useState<House[]>([]);
   const [globalParams, setGlobalParams] = useState<GlobalParameters>(DEFAULT_GLOBAL_PARAMETERS);
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
   const [undoState, setUndoState] = useState<UndoSummary>({ depth: 0, label: null });
+  const [notices, setNotices] = useState<SidecarNotice[]>([]);
+  const [successNotice, setSuccessNotice] = useState<TransientSidecarNotice | null>(null);
   /** What the toast is currently offering to undo. Null hides it. */
   const [toast, setToast] = useState<string | null>(null);
   const [mapVisibility, setMapVisibility] = useState<MapVisibilityState>({
@@ -1615,6 +2397,19 @@ function SidePanel() {
   /** How many saved-with-coordinates houses are currently pinned on the visible map, from
    *  the content script's own reconciliation -- null until one ever reports in. */
   const [mapStatus, setMapStatus] = useState<{ shown: number; total: number; missing: number } | null>(null);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    const previousSize = root.style.fontSize;
+    const previousSetting = root.dataset.sidecarFontSize;
+    root.style.fontSize = `${PANEL_FONT_PIXELS[globalParams.fontSize]}px`;
+    root.dataset.sidecarFontSize = globalParams.fontSize;
+    return () => {
+      root.style.fontSize = previousSize;
+      if (previousSetting) root.dataset.sidecarFontSize = previousSetting;
+      else delete root.dataset.sidecarFontSize;
+    };
+  }, [globalParams.fontSize]);
 
   useEffect(() => {
     if (!highlightedHouseKey) return;
@@ -1653,7 +2448,7 @@ function SidePanel() {
     const loadData = async () => {
       try {
         const result = await chrome.storage.local.get([
-          'storedHouses', 'globalParams', 'mapVisibility', 'showHousesOnMap'
+          'storedHouses', 'globalParams', 'mapVisibility', 'showHousesOnMap', 'sidecarNotices'
         ]);
         if (result.storedHouses) {
           setHouses(result.storedHouses);
@@ -1665,6 +2460,9 @@ function SidePanel() {
           // so the migration runs once. Old keys (primaryMetric) linger in storage
           // harmlessly -- nothing reads them.
           setGlobalParams(migrateGlobalParams(result.globalParams));
+        }
+        if (Array.isArray(result.sidecarNotices)) {
+          setNotices(result.sidecarNotices);
         }
         const storedMapVisibility = result.mapVisibility as Partial<MapVisibilityState> | undefined;
         setMapVisibility({
@@ -1693,6 +2491,32 @@ function SidePanel() {
         // entry was, which is enough to label a button and not enough to write one.
         const undo = (message as { undo?: UndoSummary }).undo;
         if (undo) setUndoState(undo);
+        return;
+      }
+
+      if (
+        typeof message === 'object' && message !== null &&
+        (message as { action?: string }).action === 'sidecarNoticesUpdated' &&
+        Array.isArray((message as { notices?: unknown }).notices)
+      ) {
+        setNotices((message as { notices: SidecarNotice[] }).notices);
+        return;
+      }
+
+      if (
+        typeof message === 'object' && message !== null &&
+        (message as { action?: string }).action === 'sidecarTransientNotice'
+      ) {
+        const incoming = (message as { notice?: Partial<TransientSidecarNotice> }).notice;
+        if (incoming && typeof incoming.message === 'string'
+            && (incoming.source === 'redfin' || incoming.source === 'zillow' || incoming.source === 'homes')) {
+          setSuccessNotice({
+            id: `${Date.now()}-${Math.random()}`,
+            source: incoming.source,
+            address: typeof incoming.address === 'string' ? incoming.address : null,
+            message: incoming.message
+          });
+        }
         return;
       }
 
@@ -1760,7 +2584,7 @@ function SidePanel() {
   const visibleHouseCount = houses.filter(houseIsVisible).length;
 
   const toggleHouseOnMap = useCallback(async (house: House) => {
-    if ((house.latitude === null || house.longitude === null) && !houseIsVisible(house)) return;
+    if (!houseHasMapCoordinates(house)) return;
     const key = houseKey(house);
     const response = await chrome.runtime.sendMessage({ action: 'toggleMapHouse', key });
     if (response?.ok && response.state) setMapVisibility(response.state);
@@ -1777,6 +2601,12 @@ function SidePanel() {
     if (response?.ok && response.state) setMapVisibility(response.state);
   }, [mapVisibility.defaultVisible]);
 
+  const dismissNotice = useCallback((id: string) => {
+    setNotices((current) => current.filter((notice) => notice.id !== id));
+    chrome.runtime.sendMessage({ action: 'dismissSidecarNotice', id }).catch(() => {});
+  }, []);
+  const dismissSuccessNotice = useCallback(() => setSuccessNotice(null), []);
+
   return (
     <div className={`min-h-screen p-4 ${globalParams.isDarkMode ? 'dark bg-gray-900' : 'bg-gray-100'}`}>
       <Title />
@@ -1784,6 +2614,14 @@ function SidePanel() {
         parameters={globalParams} 
         setParameters={setGlobalParams}
       />
+      <NoticeCenter
+        notices={notices}
+        onDismiss={dismissNotice}
+        aboveUndo={Boolean(toast && undoState.depth > 0)}
+      />
+      {successNotice && (
+        <SuccessToast notice={successNotice} onDismiss={dismissSuccessNotice} />
+      )}
       {houses.length > 0 && (
         <div className="flex items-center gap-2 mb-3">
           <button
@@ -1963,7 +2801,7 @@ export function ParametersSelector({
   parameters: GlobalParameters, 
   setParameters: (params: GlobalParameters) => void 
 }) {
-  const [isExpanded, setIsExpanded] = useState(true);
+  const [isExpanded, setIsExpanded] = useState(false);
 
   return (
     <div className="mb-6 bg-gray-50 dark:bg-gray-800 rounded-lg p-4 shadow-sm border border-gray-200 dark:border-gray-700">
@@ -2007,14 +2845,64 @@ export function ParametersSelector({
         </p>
 
         <div>
+          <span className="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Text size</span>
+          <div className="grid grid-cols-3 rounded-md bg-gray-100 p-0.5 dark:bg-gray-900" role="group" aria-label="Panel text size">
+            {(['compact', 'standard', 'large'] as PanelFontSize[]).map((size) => {
+              const selected = parameters.fontSize === size;
+              return (
+                <button
+                  key={size}
+                  type="button"
+                  data-testid={`font-size-${size}`}
+                  aria-pressed={selected}
+                  className={`rounded px-2 py-1.5 text-xs font-medium capitalize transition-colors ${selected
+                    ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+                    : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'}`}
+                  onClick={() => setParameters({ ...parameters, fontSize: size })}
+                >
+                  {size}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        <div>
           <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Financing</span>
           <div className="grid grid-cols-2 gap-3">
-            <GlobalNumberField id="percentDownInput" label="Down payment" value={parameters.percentDown} max={100}
-              onChange={(v) => setParameters({ ...parameters, percentDown: v ?? 0 })} />
+            <div className="col-span-2 rounded-md border border-gray-200 p-2.5 dark:border-gray-700">
+              <div className="mb-2 flex items-center justify-between gap-3">
+                <span className="text-xs text-gray-600 dark:text-gray-400">Default down payment</span>
+                <div className="flex rounded bg-gray-100 p-0.5 dark:bg-gray-900" role="group" aria-label="Default down payment input mode">
+                  {(['percent', 'dollars'] as DownPaymentMode[]).map((inputMode) => (
+                    <button
+                      key={inputMode}
+                      type="button"
+                      data-testid={`global-down-payment-mode-${inputMode}`}
+                      aria-pressed={parameters.downPaymentMode === inputMode}
+                      className={`min-w-9 rounded px-2 py-1 text-xs font-medium ${parameters.downPaymentMode === inputMode
+                        ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+                        : 'text-gray-500 dark:text-gray-400'}`}
+                      onClick={() => setParameters({ ...parameters, downPaymentMode: inputMode })}
+                    >
+                      {inputMode === 'percent' ? '%' : '$'}
+                    </button>
+                  ))}
+                </div>
+              </div>
+              {parameters.downPaymentMode === 'percent' ? (
+                <GlobalNumberField id="percentDownInput" label="Percent of purchase price" value={parameters.percentDown} max={100}
+                  onChange={(v) => setParameters({ ...parameters, percentDown: v ?? 0 })} />
+              ) : (
+                <GlobalNumberField id="downPaymentDollarsInput" label="Cash amount ($)" value={parameters.downPaymentDollars} suffix={null}
+                  onChange={(v) => setParameters({ ...parameters, downPaymentDollars: v ?? 0 })} />
+              )}
+              <p className="mt-2 text-[11px] text-gray-400 dark:text-gray-500">
+                Houses can override both the input style and amount in Purchase.
+              </p>
+            </div>
             <GlobalNumberField id="interestRateInput" label="Interest rate" value={parameters.interestRate} max={20}
               onChange={(v) => setParameters({ ...parameters, interestRate: v ?? 0 })} />
-            <GlobalNumberField id="downPaymentInput" label="Max cash down" value={parameters.maxDown} suffix="$"
-              onChange={(v) => setParameters({ ...parameters, maxDown: v })} />
             <GlobalNumberField id="pmiRateInput" label="PMI (under 20% down)" value={parameters.pmiRate} max={5}
               onChange={(v) => setParameters({ ...parameters, pmiRate: v ?? 0 })} />
           </div>
@@ -2084,45 +2972,103 @@ export function ParametersSelector({
 
         <div>
           <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Metrics on each card</span>
-          <div className="flex flex-col gap-2">
-            {Array.from({ length: CARD_METRIC_COUNT }, (_, slot) => {
-              // Scoped to the active mode, and stored under it: a flip has no DSCR to offer,
-              // and a selection made for one strategy must not follow the user into another.
+          <MetricSelects
+            mode={resolveMode(null, parameters.mode).value}
+            selected={cardMetricsFor(parameters, resolveMode(null, parameters.mode).value)}
+            onChange={(next) => {
               const activeMode = resolveMode(null, parameters.mode).value;
-              const selected = cardMetricsFor(parameters, activeMode);
-              return (
-                <select
-                  key={slot}
-                  id={`cardMetric${slot}Input`}
-                  aria-label={`Card metric ${slot + 1}`}
-                  className="rounded border border-gray-300 dark:border-gray-600 p-2 bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 text-sm"
-                  value={selected[slot]}
-                  onChange={(e) => {
-                    const next = [...selected];
-                    const chosen = e.target.value as MetricKey;
-                    // Picking a metric already in another slot would render it twice, so swap
-                    // the two rather than silently dropping one.
-                    const existing = next.indexOf(chosen);
-                    if (existing !== -1) next[existing] = next[slot];
-                    next[slot] = chosen;
-                    setParameters({
-                      ...parameters,
-                      cardMetrics: { ...parameters.cardMetrics, [activeMode]: next }
-                    });
-                  }}
-                >
-                  {MODES[activeMode].metrics.map((metric) => (
-                    <option key={metric.key} value={metric.key}>{metric.longLabel}</option>
-                  ))}
-                </select>
-              );
-            })}
-          </div>
+              setParameters({
+                ...parameters,
+                cardMetrics: { ...parameters.cardMetrics, [activeMode]: next }
+              });
+            }}
+          />
         </div>
 
       </div>
     </div>
   );
+}
+
+function PrivacyDisclosure({ onAccept }: { onAccept: () => void }) {
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState(false);
+
+  const accept = async () => {
+    setSaving(true);
+    setError(false);
+    try {
+      await chrome.storage.local.set({ [PRIVACY_CONSENT_KEY]: PRIVACY_CONSENT_VERSION });
+      onAccept();
+    } catch {
+      setSaving(false);
+      setError(true);
+    }
+  };
+
+  return (
+    <main className="min-h-screen bg-gray-100 p-4 text-gray-900">
+      <section className="mx-auto max-w-md rounded-xl border border-gray-200 bg-white p-5 shadow-sm">
+        <h1 className="text-2xl font-bold">Investor Sidecar</h1>
+        <h2 className="mt-5 text-lg font-semibold">Before you start</h2>
+        <p className="mt-2 text-sm leading-6 text-gray-700">
+          Investor Sidecar reads real-estate listing details on Redfin, Zillow, and Homes.com
+          to analyze properties and comparables you choose.
+        </p>
+        <ul className="mt-3 list-disc space-y-2 pl-5 text-sm leading-5 text-gray-700">
+          <li>Saved properties, listing details, and calculator inputs stay in this browser.</li>
+          <li>Tracked properties may refresh automatically when you open their detail pages.</li>
+          <li>There are no accounts, analytics, ads, or developer-operated data servers.</li>
+        </ul>
+        <p className="mt-4 text-xs leading-5 text-gray-500">
+          By continuing, you agree to this local use of supported listing-site content. Read the{' '}
+          <a className="text-blue-700 underline" href={PRIVACY_POLICY_URL} target="_blank" rel="noreferrer">
+            privacy policy
+          </a>.
+        </p>
+        <button
+          type="button"
+          onClick={accept}
+          disabled={saving}
+          className="mt-5 w-full rounded-lg bg-blue-700 px-4 py-2.5 font-medium text-white hover:bg-blue-800 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {saving ? 'Saving…' : 'Continue'}
+        </button>
+        {error && (
+          <p role="alert" className="mt-3 text-sm text-red-700">
+            Chrome could not save your choice. Please try again.
+          </p>
+        )}
+      </section>
+    </main>
+  );
+}
+
+function SidePanel() {
+  const [consent, setConsent] = useState<'loading' | 'required' | 'accepted'>('loading');
+
+  useEffect(() => {
+    let active = true;
+    chrome.storage.local.get(PRIVACY_CONSENT_KEY)
+      .then((stored) => {
+        if (!active) return;
+        setConsent(
+          stored[PRIVACY_CONSENT_KEY] === PRIVACY_CONSENT_VERSION ? 'accepted' : 'required'
+        );
+      })
+      .catch(() => {
+        if (active) setConsent('required');
+      });
+    return () => { active = false; };
+  }, []);
+
+  if (consent === 'loading') {
+    return <p className="p-4 text-sm text-gray-600">Loading Investor Sidecar…</p>;
+  }
+  if (consent === 'required') {
+    return <PrivacyDisclosure onAccept={() => setConsent('accepted')} />;
+  }
+  return <InvestorSidecarPanel />;
 }
 
 export default SidePanel

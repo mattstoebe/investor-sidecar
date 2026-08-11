@@ -18,12 +18,15 @@ interface InjectionTarget {
 }
 
 interface Driver {
+  activateButton(button: HTMLElement): Promise<void>;
+  initAfterPrivacyConsent(): Promise<void>;
   injectInto(target: InjectionTarget, button: Element): boolean;
   createCalculatorElement(
     handler: () => unknown,
-    options?: { className?: string; label?: string }
+    options?: { className?: string; label?: string; invalidReason?: string; houseData?: Record<string, unknown> }
   ): HTMLElement;
   ensureCalculatorStyles(): void;
+  updateMapPinOcclusion(): void;
   ensureCalculatorOnDetailPage(): void;
   ensureCalculatorOnCard(cardEl: Element): void;
   setCompSession(session: unknown): void;
@@ -34,6 +37,8 @@ interface Driver {
   setFocusedMapHouseKey(value: string | null): void;
   setMapVisibility(defaultVisible: boolean, exceptions: string[]): void;
   setStoredHousesForMap(houses: unknown[]): void;
+  setSavedHouseKeys(keys: string[]): void;
+  setSavedCompKeys(keys: string[]): void;
   mapHouseKey(house: unknown): string;
   installMapPinInterceptors(): void;
   sendMessageCalls: Array<Record<string, unknown>>;
@@ -57,10 +62,15 @@ interface Driver {
  * SidecarParsers directly, and it's a separate content-script global in production, not an
  * import content.js's own source carries.
  */
-function loadDriver(siteStub?: Record<string, unknown>): Driver {
+function loadDriver(
+  siteStub?: Record<string, unknown>,
+  privacyConsentVersion: number | null = 1,
+  responseForMessage: (message: Record<string, unknown>) => unknown = () => ({ ok: true, added: true }),
+  storedHouses: unknown[] = []
+): Driver {
   const parsersSource = readFileSync(resolve(__dirname, '../public/scripts/sites/parsers.js'), 'utf8');
   const source = readFileSync(resolve(__dirname, '../public/scripts/content.js'), 'utf8');
-  const withoutBootstrap = source.replace(/\ninit\(\);\s*$/, '\n');
+  const withoutBootstrap = source.replace(/\ninitAfterPrivacyConsent\(\);\s*$/, '\n');
   // `site` is resolved once at load from the adapter list. Overriding it after the fact is
   // how a specific adapter shape gets tested without a matching hostname.
   const withSiteOverride = siteStub
@@ -76,8 +86,9 @@ function loadDriver(siteStub?: Record<string, unknown>): Driver {
     'ZillowAdapter',
     'HomesAdapter',
     `${parsersSource}\n${withSiteOverride}; return {
-      injectInto, createCalculatorElement, ensureCalculatorStyles, ensureCalculatorOnDetailPage,
-      ensureCalculatorOnCard, actionForListing,
+      activateButton, injectInto, createCalculatorElement, ensureCalculatorStyles, ensureCalculatorOnDetailPage,
+      ensureCalculatorOnCard, actionForListing, updateMapPinOcclusion,
+      initAfterPrivacyConsent,
       setCompSession: (s) => { compSession = s; },
       reconcileMapPins, sweepMapPins, mapHouseKey, installMapPinInterceptors,
       setShowHousesOnMap: (v) => {
@@ -93,6 +104,14 @@ function loadDriver(siteStub?: Record<string, unknown>): Driver {
         mapVisibilityState = { defaultVisible, exceptions: new Set(exceptions) };
       },
       setStoredHousesForMap: (h) => { storedHousesForMap = h; },
+      setSavedHouseKeys: (keys) => {
+        savedHouseKeys = new Set(keys);
+        document.querySelectorAll('[data-sidecar-property-key]').forEach((button) => syncSavedCalculator(button, null));
+      },
+      setSavedCompKeys: (keys) => {
+        savedCompKeys = new Set(keys);
+        document.querySelectorAll('[data-sidecar-comp-key]').forEach((button) => syncSavedCalculator(button, null));
+      },
       StorageManager, buildComp
     };`
   );
@@ -101,11 +120,19 @@ function loadDriver(siteStub?: Record<string, unknown>): Driver {
   // the manifest -- this suite covers the driver, so a host-matching stub is enough.
   const sendMessageCalls: Array<Record<string, unknown>> = [];
   const chromeStub = {
+    storage: {
+      local: {
+        get: async () => privacyConsentVersion === null
+          ? {}
+          : { privacyConsentVersion, storedHouses }
+      },
+      onChanged: { addListener: () => {}, removeListener: () => {} }
+    },
     runtime: {
       onMessage: { addListener: () => {} },
       sendMessage: async (message: Record<string, unknown>) => {
         sendMessageCalls.push(message);
-        return { ok: true, added: true };
+        return responseForMessage(message);
       },
       lastError: undefined as unknown
     }
@@ -122,6 +149,18 @@ beforeEach(() => {
   document.head.innerHTML = '';
   document.body.innerHTML = '';
   driver = loadDriver();
+});
+
+describe('privacy consent', () => {
+  it('does not inspect the page before consent', async () => {
+    const findCardElements = vi.fn(() => []);
+    driver = loadDriver({ findCardElements }, null);
+
+    await driver.initAfterPrivacyConsent();
+
+    expect(findCardElements).not.toHaveBeenCalled();
+    expect(document.querySelector('.bp-CalculatorExtension')).toBeNull();
+  });
 });
 
 describe('injectInto', () => {
@@ -393,6 +432,33 @@ describe('card injection after async card hydration', () => {
     d.ensureCalculatorOnCard(card);
     expect(card.querySelector('.bp-CalculatorExtension')).not.toBeNull();
   });
+
+  it('moves a fallback button when Redfin hydrates its real action row', () => {
+    document.body.innerHTML = '<div id="card"></div>';
+    const card = document.getElementById('card')!;
+    const site = {
+      id: 'redfin',
+      isInjectableCard: () => true,
+      extractFromCard: () => ({ propertyID: '1', price: '$425,000', url: '/home/1' }),
+      cardInjectionTarget: (el: Element) => ({
+        container: el.querySelector('#actions') ?? el,
+        insertAfter: null
+      }),
+      cardButtonClassName: 'bp-CalculatorExtension'
+    };
+    const d = loadDriver(site);
+
+    d.ensureCalculatorOnCard(card);
+    expect(card.querySelectorAll('.bp-CalculatorExtension')).toHaveLength(1);
+    expect(card.querySelector(':scope > .bp-CalculatorExtension')).not.toBeNull();
+
+    card.insertAdjacentHTML('afterbegin', '<div id="actions"></div>');
+    d.ensureCalculatorOnCard(card);
+
+    expect(card.querySelectorAll('.bp-CalculatorExtension')).toHaveLength(1);
+    expect(card.querySelector('#actions > .bp-CalculatorExtension')).not.toBeNull();
+    expect(card.querySelector(':scope > .bp-CalculatorExtension')).toBeNull();
+  });
 });
 
 describe('detail-page injection', () => {
@@ -477,6 +543,211 @@ describe('detail-page injection', () => {
     d.ensureCalculatorOnDetailPage();
     expect(document.querySelector('.bp-CalculatorExtension')).toBeNull();
   });
+
+  it('marks a detail-page comp green when that source/property is already attached', () => {
+    document.body.innerHTML = '<div id="bar"></div>';
+    const d = loadDriver({
+      ...detailSite(() => ({ container: document.getElementById('bar') })),
+      id: 'redfin',
+      extractFromDetailPage: () => ({
+        source: 'redfin', propertyID: '177428871', address: '8416 S Cottage Grove Ave',
+        price: '$425,000', beds: '3', baths: '2', sqft: '1500', url: '/home/177428871'
+      }),
+      listingStatusFromDetail: () => 'active'
+    });
+    d.setCompSession({
+      kind: 'sold', targetKey: 'redfin:subject', subject: { address: '7918 S Champlain Ave' }
+    });
+    d.setSavedCompKeys(['redfin:177428871:sold:']);
+
+    d.ensureCalculatorOnDetailPage();
+    const button = document.querySelector('.bp-CalculatorExtension')!;
+    expect(button).toHaveAttribute('data-state', 'saved');
+    expect(button).toHaveAttribute('title', 'Already added as a comp');
+    expect(button).toHaveAttribute('aria-label', 'Already added as a comp for 7918 S Champlain Ave');
+    expect(button).toHaveTextContent('Added');
+    expect(button).not.toHaveTextContent('Add as comp');
+  });
+
+  it('hydrates the saved-comp lookup before the first detail-page insertion after refresh', async () => {
+    document.body.innerHTML = '<div id="bar"></div>';
+    const bar = document.getElementById('bar')!;
+    const statesAtInsert: Array<string | undefined> = [];
+    const append = bar.appendChild.bind(bar);
+    bar.appendChild = ((node: Node) => {
+      const button = node instanceof Element
+        ? node.querySelector('.bp-CalculatorExtension') ?? node
+        : null;
+      statesAtInsert.push(button instanceof HTMLElement ? button.dataset.state : undefined);
+      return append(node);
+    }) as typeof bar.appendChild;
+
+    const session = {
+      kind: 'sold', targetKey: 'redfin:subject', subject: { address: '7918 S Champlain Ave' }
+    };
+    const site = {
+      ...detailSite(() => ({ container: bar })),
+      id: 'redfin',
+      extractFromDetailPage: () => ({
+        source: 'redfin', propertyID: '177428871', address: '8416 S Cottage Grove Ave',
+        price: '$425,000', beds: '3', baths: '2', sqft: '1500', url: '/home/177428871'
+      }),
+      listingStatusFromDetail: () => 'active'
+    };
+    const d = loadDriver(
+      site,
+      1,
+      (message) => message.action === 'getCompSession' ? { session } : { ok: true },
+      [{
+        source: 'redfin', propertyID: 'subject', comps: [{
+          source: 'redfin', propertyID: '177428871', kind: 'sold',
+          address: '8416 S Cottage Grove Ave', amount: 425000, url: '/home/177428871'
+        }]
+      }]
+    );
+
+    // This test needs init's hydration path, not its long-lived map click listeners;
+    // suppress those so they cannot capture unrelated map tests later in this jsdom file.
+    const addDocumentListener = document.addEventListener.bind(document);
+    document.addEventListener = ((type: string, listener: EventListenerOrEventListenerObject, options?: boolean | AddEventListenerOptions) => {
+      if (['click', 'pointerdown', 'pointerup', 'mousedown', 'mouseup', 'keydown'].includes(type)) return;
+      addDocumentListener(type, listener, options);
+    }) as typeof document.addEventListener;
+    await d.initAfterPrivacyConsent();
+    document.addEventListener = addDocumentListener as typeof document.addEventListener;
+    await vi.waitFor(() => expect(statesAtInsert).toEqual(['saved']));
+    expect(document.querySelector('.bp-CalculatorExtension')).toHaveTextContent('Added');
+  });
+
+  it('treats a stale duplicate comp click as idempotent instead of showing an error', async () => {
+    document.body.innerHTML = '<div id="bar"></div>';
+    const site = {
+      ...detailSite(() => ({ container: document.getElementById('bar') })),
+      id: 'redfin',
+      extractFromDetailPage: () => ({
+        source: 'redfin', propertyID: '177428871', address: '8416 S Cottage Grove Ave',
+        price: '$425,000', beds: '3', baths: '2', sqft: '1500', url: '/home/177428871'
+      }),
+      listingStatusFromDetail: () => 'active'
+    };
+    const d = loadDriver(site, 1, (message) => message.action === 'addComp'
+      ? { ok: true, added: false, reason: 'Already added' }
+      : { ok: true });
+    d.setCompSession({
+      kind: 'sold', targetKey: 'redfin:subject', subject: { address: '7918 S Champlain Ave' }
+    });
+    d.ensureCalculatorOnDetailPage();
+
+    const button = document.querySelector('.bp-CalculatorExtension') as HTMLElement;
+    await d.activateButton(button);
+    expect(button).toHaveAttribute('data-state', 'saved');
+    expect(button).toHaveTextContent('Added');
+    expect(d.sendMessageCalls.some((message) => message.action === 'addSidecarNotice')).toBe(false);
+    expect(d.sendMessageCalls.find((message) => message.action === 'sidecarTransientNotice')).toMatchObject({
+      notice: {
+        severity: 'success',
+        source: 'redfin',
+        address: '8416 S Cottage Grove Ave'
+      }
+    });
+  });
+
+  it('marks a rental detail starting price red and blocks it at click time', async () => {
+    document.body.innerHTML = '<div id="bar"></div>';
+    const d = loadDriver({
+      ...detailSite(() => ({ container: document.getElementById('bar') })),
+      id: 'redfin',
+      isRentalDetailPage: () => true,
+      extractFromDetailPage: () => ({
+        propertyID: '177428871', address: '8416 S Cottage Grove Ave', price: '1099',
+        beds: '1', baths: '1', url: 'https://www.redfin.com/apartment/177428871'
+      }),
+      detailCompFacts: () => ({ amountText: '$1,099+ /mo', priceLabel: null, soldDateText: '' })
+    });
+    d.setCompSession({
+      kind: 'rent', targetKey: 'redfin:13224725', unitGroupId: 'second-unit',
+      subject: { address: '7918 S Champlain Ave' }
+    });
+
+    d.ensureCalculatorOnDetailPage();
+    const button = document.querySelector('.bp-CalculatorExtension')!;
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button.getAttribute('title')).toMatch(/from.*price/i);
+
+    await d.activateButton(button as HTMLElement);
+    await vi.waitFor(() => expect(button).toHaveAttribute('data-state', 'error'));
+    expect(d.sendMessageCalls.find((message) => message.action === 'addComp')).toBeUndefined();
+    await vi.waitFor(() => {
+      expect(d.sendMessageCalls.find((message) => message.action === 'addSidecarNotice')).toMatchObject({
+        notice: {
+          severity: 'error',
+          source: 'redfin',
+          propertyID: '177428871',
+          address: '8416 S Cottage Grove Ave',
+          unitGroupId: 'second-unit'
+        }
+      });
+    });
+    expect(button.querySelector('.bp-CalculatorExtension__flash')).toBeNull();
+  });
+
+  it('shows a valid Add as comp button on a monthly rental detail page', () => {
+    document.body.innerHTML = '<div id="bar"></div>';
+    const d = loadDriver({
+      ...detailSite(() => ({ container: document.getElementById('bar') })),
+      id: 'homes',
+      isValidPropertyId: (id: unknown) => /^[a-z0-9]{6,}$/i.test(String(id ?? '')),
+      isRentalDetailPage: () => true,
+      extractFromDetailPage: () => ({
+        source: 'homes', propertyID: 'fl6r0zg27zyf6', address: '5852 S Prairie Ave Unit 2',
+        price: '2300', beds: '3', baths: '2', sqft: '1250',
+        url: 'https://www.homes.com/property/example/fl6r0zg27zyf6/'
+      }),
+      detailCompFacts: () => ({
+        amountText: '$2,300 Total Monthly Price', priceLabel: null, soldDateText: ''
+      })
+    });
+    d.setCompSession({
+      kind: 'rent', targetKey: 'redfin:13224725',
+      subject: { address: '7918 S Champlain Ave' }
+    });
+
+    d.ensureCalculatorOnDetailPage();
+
+    const button = document.querySelector('.bp-CalculatorExtension');
+    expect(button).not.toBeNull();
+    expect(button).toHaveTextContent('Add as comp');
+    expect(button).not.toHaveAttribute('data-sidecar-invalid-comp');
+  });
+});
+
+describe('saved Analyze state', () => {
+  const cardSite = {
+    id: 'redfin',
+    isInjectableCard: () => true,
+    extractFromCard: () => ({
+      source: 'redfin', propertyID: '42', address: '42 Saved St', price: '$200,000',
+      beds: '2', baths: '1', sqft: '900', url: '/home/42'
+    }),
+    listingStatusFromCard: () => 'active',
+    cardInjectionTarget: (el: Element) => ({ container: el, insertAfter: null }),
+    cardButtonClassName: 'bp-CalculatorExtension'
+  };
+
+  it('renders a stored source/property calculator green and reacts to removal', () => {
+    document.body.innerHTML = '<div id="card"></div>';
+    const d = loadDriver(cardSite);
+    d.setSavedHouseKeys(['redfin:42']);
+    d.ensureCalculatorOnCard(document.getElementById('card')!);
+
+    const button = document.querySelector('.bp-CalculatorExtension')!;
+    expect(button).toHaveAttribute('data-state', 'saved');
+    expect(button).toHaveAttribute('aria-label', 'Already in Investor Sidecar');
+
+    d.setSavedHouseKeys([]);
+    expect(button).toHaveAttribute('data-state', 'idle');
+    expect(button).toHaveAttribute('aria-label', 'Analyze with Investor Sidecar');
+  });
 });
 
 /**
@@ -535,7 +806,10 @@ describe('card injection: comp session kind must match the page', () => {
   const compCardSite = (price: string) => ({
     id: 'redfin',
     isInjectableCard: () => true,
-    extractFromCard: () => ({ propertyID: '1', price, url: '/home/1' }),
+    extractFromCard: () => ({
+      propertyID: '1', address: '9 Rental St', price,
+      beds: '3', baths: '1', url: '/home/1'
+    }),
     compFacts: () => ({ amountText: price, priceLabel: null, soldDateText: '' }),
     cardInjectionTarget: (el: Element) => ({ container: el, insertAfter: null }),
     cardButtonClassName: 'bp-CalculatorExtension'
@@ -569,8 +843,28 @@ describe('card injection: comp session kind must match the page', () => {
     expect(render('$1.10M', 'sold').querySelector('.bp-CalculatorExtension')).not.toBeNull();
   });
 
-  it('still withholds the button on a multi-unit "from" price during a rent session', () => {
-    expect(render('$1,200+/mo', 'rent').querySelector('.bp-CalculatorExtension')).toBeNull();
+  it('marks a multi-unit "from" price red during a rent session', () => {
+    const button = render('$1,200+/mo', 'rent').querySelector('.bp-CalculatorExtension');
+    expect(button).not.toBeNull();
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button).toHaveAttribute('aria-invalid', 'true');
+    expect(button?.getAttribute('title')).toMatch(/from.*price/i);
+  });
+
+  it('marks a rent range red and cannot save its lower bound', async () => {
+    document.body.innerHTML = '<div id="card"></div>';
+    const card = document.getElementById('card')!;
+    const price = '$5K - $7K Total Monthly Price';
+    const d = loadDriver(compCardSite(price));
+    d.setCompSession({ kind: 'rent', targetKey: 'redfin:9', subject: { address: '123 Main St' } });
+
+    d.ensureCalculatorOnCard(card);
+    const button = card.querySelector('.bp-CalculatorExtension') as HTMLElement;
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button.getAttribute('title')).toMatch(/rent range/i);
+
+    await d.activateButton(button);
+    expect(d.sendMessageCalls.some((message) => message.action === 'addComp')).toBe(false);
   });
 });
 
@@ -616,6 +910,28 @@ describe('button appearance', () => {
     driver.ensureCalculatorStyles();
     driver.ensureCalculatorStyles();
     expect(document.querySelectorAll('#calculator-styles')).toHaveLength(1);
+  });
+
+  it('keeps Zillow map pins below its selected-property popup layer', () => {
+    driver.ensureCalculatorStyles();
+    const css = document.getElementById('calculator-styles')!.textContent!;
+    expect(css).toMatch(/\.zillow-map-layer \.sidecar-MapPin[\s\S]*?z-index:\s*1/);
+  });
+
+  it('elevates Redfin native popup surfaces above Sidecar pins', () => {
+    driver.ensureCalculatorStyles();
+    const css = document.getElementById('calculator-styles')!.textContent!;
+    expect(css).toMatch(/data-sidecar-site="redfin"[\s\S]*?MapHomeCard[\s\S]*?z-index:\s*1200/);
+  });
+
+  it('keeps the comp-session banner in the bottom-left instead of over page headers', () => {
+    driver.ensureCalculatorStyles();
+    const css = document.getElementById('calculator-styles')!.textContent!;
+    const bannerRule = css.match(/#sidecar-comp-banner\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(bannerRule).toMatch(/position:\s*fixed/);
+    expect(bannerRule).toMatch(/bottom:\s*16px/);
+    expect(bannerRule).toMatch(/left:\s*16px/);
+    expect(bannerRule).not.toMatch(/(?:top|right):\s*12px/);
   });
 });
 
@@ -694,8 +1010,11 @@ describe('comp eligibility respects an adapter-declared id rule', () => {
     expect(button!.getAttribute('aria-label')).toContain('Add as comp');
   });
 
-  it('withholds it when the adapter declares nothing, keeping the digits-only default', () => {
-    expect(render({}).querySelector('.bp-CalculatorExtension')).toBeNull();
+  it('marks it red when the adapter declares nothing, keeping the digits-only default', () => {
+    const button = render({}).querySelector('.bp-CalculatorExtension');
+    expect(button).not.toBeNull();
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button?.getAttribute('title')).toMatch(/identify this listing/i);
   });
 });
 
@@ -733,6 +1052,77 @@ describe('buildComp respects an adapter-declared id rule', () => {
     const result = d.buildComp(houseData, facts, session);
     expect(result.ok).toBe(false);
     expect(result.reason).toMatch(/identify this listing from its card/i);
+  });
+});
+
+describe('unit-scoped rent comps', () => {
+  const site = {
+    id: 'redfin',
+    isInjectableCard: () => true,
+    extractFromCard: () => ({
+      propertyID: '123456', address: '9 Rental St', price: '$1,650/mo',
+      beds: '2', baths: '1', sqft: '900', url: '/home/123456'
+    }),
+    compFacts: () => ({ amountText: '$1,650/mo', priceLabel: null, soldDateText: '' }),
+    cardInjectionTarget: (el: Element) => ({ container: el, insertAfter: null }),
+    cardButtonClassName: 'bp-CalculatorExtension'
+  };
+  const session = {
+    kind: 'rent', targetKey: 'redfin:subject', unitGroupId: 'two-one',
+    unitGroup: { id: 'two-one', label: 'Second floor', quantity: 1, beds: 2, baths: 1 },
+    subject: { address: '123 Main St' }
+  };
+
+  const renderCard = (houseOverrides: Record<string, unknown> = {}, factsOverrides: Record<string, unknown> = {}) => {
+    document.body.innerHTML = '<div id="card"></div>';
+    const card = document.getElementById('card')!;
+    const d = loadDriver({
+      ...site,
+      extractFromCard: () => ({ ...site.extractFromCard(), ...houseOverrides }),
+      compFacts: () => ({ ...site.compFacts(), ...factsOverrides }),
+      listingStatusFromCard: () => 'rental'
+    });
+    d.setCompSession(session);
+    d.ensureCalculatorOnCard(card);
+    return card.querySelector('.bp-CalculatorExtension');
+  };
+
+  it('stores the selected group id on an exact bed/bath match', () => {
+    const d = loadDriver(site);
+    const result = d.buildComp(site.extractFromCard(), site.compFacts(), session);
+    expect(result.ok).toBe(true);
+    expect(result.comp).toMatchObject({ kind: 'rent', unitGroupId: 'two-one', amount: 1650 });
+  });
+
+  it('lets the user add a result whose beds or baths differ from the selected layout', () => {
+    const d = loadDriver(site);
+    const result = d.buildComp({ ...site.extractFromCard(), baths: '2' }, site.compFacts(), session);
+    expect(result.ok).toBe(true);
+    expect(result.comp).toMatchObject({ unitGroupId: 'two-one', beds: '2', baths: '2' });
+  });
+
+  it('offers the card button even when the result does not match the layout', () => {
+    const button = renderCard({ beds: '3' });
+    expect(button).not.toBeNull();
+    expect(button).not.toHaveAttribute('data-sidecar-invalid-comp');
+  });
+
+  it('shows a red calculator when the listing has no usable monthly rent', () => {
+    const button = renderCard({ price: 'Contact for Price' }, { amountText: 'Contact for Price' });
+    expect(button).not.toBeNull();
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button).toHaveAttribute('aria-invalid', 'true');
+    expect(button?.getAttribute('title')).toMatch(/monthly rent/i);
+  });
+
+  it.each([
+    ['bed count', { beds: '—' }],
+    ['bath count', { baths: 'N/A' }]
+  ])('shows a red calculator when the %s is missing', (fact, houseOverrides) => {
+    const button = renderCard(houseOverrides);
+    expect(button).not.toBeNull();
+    expect(button).toHaveAttribute('data-sidecar-invalid-comp', '1');
+    expect(button?.getAttribute('title')).toContain(fact);
   });
 });
 
@@ -916,6 +1306,34 @@ describe('map pins', () => {
     expect(pin).not.toBeNull();
     expect(pin.style.left).toBe('100px');
     expect(pin.style.top).toBe('100px');
+  });
+
+  it('hides only Homes pins covered by an open native map card', () => {
+    const site = { ...mapSite(), nativeMapPopupRects: () => [] as DOMRect[] };
+    const d = loadDriver(site);
+    d.setShowHousesOnMap(true);
+    d.setStoredHousesForMap([houseA, houseB]);
+    d.reconcileMapPins();
+
+    const pins = [...document.querySelectorAll('.sidecar-MapPin')] as HTMLElement[];
+    mockRect(pins[0], { left: 150, top: 150, width: 40, height: 54 });
+    mockRect(pins[1], { left: 500, top: 500, width: 40, height: 54 });
+    const popup = document.createElement('div');
+    mockRect(popup, { left: 140, top: 140, width: 200, height: 160 });
+    document.body.appendChild(popup);
+    site.nativeMapPopupRects = () => [popup.getBoundingClientRect()];
+
+    d.updateMapPinOcclusion();
+    expect(pins[0]).toHaveClass('sidecar-MapPin--occluded');
+    expect(pins[0]).toHaveAttribute('aria-hidden', 'true');
+    expect(pins[0]).toHaveAttribute('tabindex', '-1');
+    expect(pins[1]).not.toHaveClass('sidecar-MapPin--occluded');
+
+    popup.remove();
+    site.nativeMapPopupRects = () => [];
+    d.updateMapPinOcclusion();
+    expect(pins[0]).not.toHaveClass('sidecar-MapPin--occluded');
+    expect(pins[0]).toHaveAttribute('tabindex', '0');
   });
 
   it('skips a house with no coordinates', () => {

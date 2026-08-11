@@ -261,9 +261,9 @@ describe('a card showing a BRRRR', () => {
   it('leads with cash flow after the refinance, and what is still tied up', () => {
     ready();
     openOperating();
-    expect(screen.getByText('Cash flow after refinance')).toBeInTheDocument();
-    expect(screen.getByText('Return on cash left in')).toBeInTheDocument();
-    expect(screen.getByText('Cash left in the deal')).toBeInTheDocument();
+    expect(screen.getAllByText('Cash flow after refinance').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Return on cash left in').length).toBeGreaterThan(0);
+    expect(screen.getAllByText('Cash left in the deal').length).toBeGreaterThan(0);
   });
 
   it('totals its monthly cost on the collapsed row', () => {

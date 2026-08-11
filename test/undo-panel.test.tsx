@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor, act } from '@testing-library/react';
-import { HouseCard, UndoToast, DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
+import { HouseCard, UndoToast, DEFAULT_GLOBAL_PARAMETERS, PRIVACY_CONSENT_VERSION } from '../src/App';
 import type { House, GlobalParameters } from '../src/App';
 
 /**
@@ -81,7 +81,7 @@ describe('UndoToast', () => {
     render(<UndoToast message="Removed a house" onUndo={() => {}} onDismiss={onDismiss} />);
     expect(onDismiss).not.toHaveBeenCalled();
 
-    await act(async () => { vi.advanceTimersByTime(8000); });
+    await act(async () => { vi.advanceTimersByTime(4000); });
     expect(onDismiss).toHaveBeenCalled();
     vi.useRealTimers();
   });
@@ -106,7 +106,10 @@ describe('UndoToast', () => {
 describe('the panel end to end', () => {
   const renderPanel = async () => {
     vi.mocked(chrome.runtime.sendMessage).mockResolvedValue({ ok: true, undone: true });
-    await chrome.storage.local.set({ storedHouses: [house()] });
+    await chrome.storage.local.set({
+      storedHouses: [house()],
+      privacyConsentVersion: PRIVACY_CONSENT_VERSION
+    });
     const { default: SidePanel } = await import('../src/App');
     render(<SidePanel />);
     await screen.findByTestId('house-card');

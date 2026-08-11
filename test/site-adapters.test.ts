@@ -64,6 +64,7 @@ interface SiteAdapter {
   extractFromCard(el: Element): HouseData | null;
   extraInjectionTargets(): unknown[];
   compFacts?(el: Element): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
+  detailCompFacts?(): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
   isRentalDetailPage?(): boolean;
   listingStatusFromCard?(el: Element): string | null;
   mapPinContainer?(): Element | null;
@@ -428,6 +429,14 @@ describe('RedfinAdapter - rental listing detail page (third template)', () => {
     expect(h.latitude).toBeCloseTo(47.5682814, 4);
   });
 
+  it('preserves a rendered starting-price marker for detail comp validation', () => {
+    document.querySelector('[data-rf-test-name="stat-price"] .statsValue')!.textContent = '$1,099+ /mo';
+    // The normal extractor intentionally stays numeric; comp facts retain the signal
+    // that says this is a building-level starting price, not one unit's rent.
+    expect(RedfinAdapter.extractFromDetailPage()!.price).toBe('1099');
+    expect(RedfinAdapter.detailCompFacts!()!.amountText).toBe('$1,099+ /mo');
+  });
+
   it('returns null rather than a partial record when the rental stat blocks are absent', () => {
     document.querySelectorAll('.stat-block').forEach((el) => el.remove());
     // Falls through to the for-sale branch, which also finds nothing here.
@@ -684,6 +693,12 @@ describe('ZillowAdapter - rental listing detail page', () => {
   it('is a rental even though extractFromDetailPage\'s own price has no "/mo"', () => {
     expect(ZillowAdapter.extractFromDetailPage()!.price).toBe('3500');
     expect(ZillowAdapter.isRentalDetailPage!()).toBe(true);
+  });
+
+  it('preserves the rendered rental price for detail comp validation', () => {
+    document.querySelector('[data-testid="price"]')!.textContent = '$3,500+/mo';
+    expect(ZillowAdapter.extractFromDetailPage()!.price).toBe('3500');
+    expect(ZillowAdapter.detailCompFacts!()!.amountText).toBe('$3,500+/mo');
   });
 
   it('does not misidentify a for-sale detail page as a rental', () => {

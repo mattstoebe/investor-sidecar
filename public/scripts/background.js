@@ -1,9 +1,12 @@
 /** Service worker and sole writer of `storedHouses`. */
 import {
     houseKey, applyLocalParams, stampRevision, pushUndoEntry, undoLast,
-    addCompToHouse, removeCompFromHouse, mergePageDetailsIntoLatest
+    addCompToHouse, removeCompFromHouse, mergePageDetailsIntoLatest, activeRentUnitGroup,
+    mergeDuplicateHouseComps
 } from './house-storage.js';
 import { buildCompUrl } from './comp-links.js';
+import { mergeCompSession } from './comp-session.js';
+import { appendSidecarNotice, dismissSidecarNotice } from './sidecar-notices.js';
 
 const COMP_SESSION_STALE_MS = 6 * 60 * 60 * 1000;
 const DEFAULT_MAP_VISIBILITY = { defaultVisible: false, exceptions: [] };
@@ -53,6 +56,7 @@ function summariseUndo(log) {
 
 // Serialize all read-modify-write access to stored houses.
 let storedHousesQueue = Promise.resolve();
+let compSessionStartQueue = Promise.resolve();
 
 function mutateStoredHouses(mutate, undoable) {
     const run = async () => {
@@ -90,6 +94,47 @@ function mutateStoredHouses(mutate, undoable) {
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === 'addSidecarNotice') {
+        (async () => {
+            const stored = await chrome.storage.local.get('sidecarNotices');
+            const id = typeof crypto?.randomUUID === 'function'
+                ? crypto.randomUUID()
+                : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+            const result = appendSidecarNotice(stored.sidecarNotices, request.notice, { id });
+            if (!result.notice) {
+                sendResponse({ ok: false, reason: 'Invalid notice.' });
+                return;
+            }
+            if (!result.duplicate) {
+                await chrome.storage.local.set({ sidecarNotices: result.notices });
+                chrome.runtime.sendMessage(
+                    { action: 'sidecarNoticesUpdated', notices: result.notices },
+                    () => { void chrome.runtime.lastError; }
+                );
+            }
+            sendResponse({ ok: true, duplicate: result.duplicate, notice: result.notice });
+        })().catch((error) => {
+            sendResponse({ ok: false, reason: error instanceof Error ? error.message : 'Chrome storage failed' });
+        });
+        return true;
+    }
+
+    if (request.action === 'dismissSidecarNotice') {
+        (async () => {
+            const stored = await chrome.storage.local.get('sidecarNotices');
+            const notices = dismissSidecarNotice(stored.sidecarNotices, request.id);
+            await chrome.storage.local.set({ sidecarNotices: notices });
+            chrome.runtime.sendMessage(
+                { action: 'sidecarNoticesUpdated', notices },
+                () => { void chrome.runtime.lastError; }
+            );
+            sendResponse({ ok: true, notices });
+        })().catch((error) => {
+            sendResponse({ ok: false, reason: error instanceof Error ? error.message : 'Chrome storage failed' });
+        });
+        return true;
+    }
+
     if (request.action === 'enrichHouseFromPage') {
         (async () => {
             const house = request.house;
@@ -256,7 +301,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 await mutateStoredHouses((houses) => {
                     const result = addCompToHouse(houses, targetKey, comp);
                     if (!result) { outcome = 'missing'; return null; }
-                    if (result.duplicate) { outcome = 'duplicate'; return null; }
+                    if (result.duplicate && !result.merged) { outcome = 'duplicate'; return null; }
+                    if (result.merged) { outcome = 'merged'; return result.updatedHouses; }
                     outcome = 'added';
                     return result.updatedHouses;
                 });
@@ -265,6 +311,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     sendResponse({ ok: false, reason: 'That house is no longer tracked.' });
                 } else if (outcome === 'duplicate') {
                     sendResponse({ ok: true, added: false, reason: 'Already added' });
+                } else if (outcome === 'merged') {
+                    sendResponse({ ok: true, added: true, merged: true, reason: 'Added another listing link' });
                 } else {
                     sendResponse({ ok: true, added: true });
                 }
@@ -279,10 +327,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === "removeComp") {
-        const { targetKey, compKey } = request;
-        if (targetKey && compKey) {
+        const { targetKey } = request;
+        const compKeys = Array.isArray(request.compKeys) ? request.compKeys : [request.compKey].filter(Boolean);
+        if (targetKey && compKeys.length > 0) {
             mutateStoredHouses((houses) => {
-                const result = removeCompFromHouse(houses, targetKey, compKey);
+                const result = removeCompFromHouse(houses, targetKey, compKeys);
                 return result ? result.updatedHouses : null;
             }, { op: 'comp', key: targetKey, label: 'Removed a comp' }).catch((error) => {
                 console.error('Error removing comp:', error);
@@ -357,15 +406,15 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     }
 
     if (request.action === "startCompSession") {
-        (async () => {
-            const { targetKey, kind, searchSource } = request;
+        const start = async () => {
+            const { targetKey, kind, searchSource, unitGroupId } = request;
             if (!targetKey || (kind !== 'rent' && kind !== 'sold')
                 || (searchSource && !['redfin', 'zillow', 'homes'].includes(searchSource))) {
                 sendResponse({ ok: false, reason: 'Invalid comp session request.' });
                 return;
             }
             try {
-                const stored = await chrome.storage.local.get('storedHouses');
+                const stored = await chrome.storage.local.get(['storedHouses', 'compSession']);
                 const houses = stored.storedHouses || [];
                 const house = houses.find((h) => houseKey(h) === targetKey);
                 if (!house) {
@@ -373,11 +422,21 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     return;
                 }
 
+                const unitGroup = kind === 'rent' && unitGroupId
+                    ? activeRentUnitGroup(house, unitGroupId)
+                    : null;
+                if (kind === 'rent' && unitGroupId && !unitGroup) {
+                    sendResponse({ ok: false, reason: 'That unit layout is no longer active. Reopen the rent section and try again.' });
+                    return;
+                }
+                const searchBeds = unitGroup ? unitGroup.beds : house.beds;
+                const searchBaths = unitGroup ? unitGroup.baths : house.baths;
+
                 const url = buildCompUrl({
                     source: searchSource || house.source || 'redfin',
                     address: house.address,
-                    beds: house.beds,
-                    baths: house.baths,
+                    beds: searchBeds,
+                    baths: searchBaths,
                     kind
                 });
                 if (!url) {
@@ -387,23 +446,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
 
                 // Persist the session before a fast search page can ask for it.
                 const tab = await chrome.tabs.create({ url: 'about:blank', active: false });
-                await chrome.storage.local.set({
-                    compSession: {
-                        tabIds: [tab.id],
-                        targetKey,
-                        kind,
-                        searchSource: searchSource || house.source || 'redfin',
-                        subject: {
-                            address: house.address,
-                            price: house.price,
-                            beds: house.beds,
-                            baths: house.baths,
-                            sqft: house.sqft,
-                            latitude: house.latitude ?? null,
-                            longitude: house.longitude ?? null
+                const nextSession = {
+                    tabIds: [tab.id],
+                    targetKey,
+                    kind,
+                    searchSource: searchSource || house.source || 'redfin',
+                    ...(unitGroup ? {
+                        unitGroupId: unitGroup.id,
+                        unitGroup: {
+                            id: unitGroup.id,
+                            label: unitGroup.label || '',
+                            quantity: unitGroup.quantity,
+                            beds: unitGroup.beds,
+                            baths: unitGroup.baths
                         },
-                        startedAt: Date.now()
-                    }
+                    } : {}),
+                    subject: {
+                        address: house.address,
+                        price: house.price,
+                        beds: searchBeds,
+                        baths: searchBaths,
+                        sqft: house.sqft,
+                        latitude: house.latitude ?? null,
+                        longitude: house.longitude ?? null
+                    },
+                    startedAt: Date.now()
+                };
+                await chrome.storage.local.set({
+                    compSession: mergeCompSession(stored.compSession || null, nextSession)
                 });
                 await chrome.tabs.update(tab.id, { url, active: true });
                 sendResponse({ ok: true });
@@ -413,7 +483,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                     reason: error instanceof Error ? error.message : 'Chrome storage failed'
                 });
             }
-        })();
+        };
+        compSessionStartQueue = compSessionStartQueue.then(start, start);
         return true;
     }
 
@@ -478,6 +549,10 @@ chrome.tabs.onRemoved.addListener((tabId) => {
         }
     });
 });
+
+// One-time, idempotent migration for comps captured from more than one website before
+// address dedupe existed. It also makes exports and every panel consumer see one row.
+void mutateStoredHouses((houses) => mergeDuplicateHouseComps(houses));
 
 chrome.runtime.onInstalled.addListener(() => {
     if (chrome.sidePanel) {

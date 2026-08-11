@@ -152,12 +152,15 @@ Flow:
    cooperation from the page, since Chrome records `openerTabId` for both a `target="_blank"`
    link and a `window.open()` call. Deliberately unbounded: the natural ceiling on how many
    tabs one comp hunt opens is the tab picker, not a cap worth enforcing.
-5. Session ends when: the user clicks **Done** on the banner, every tab in `tabIds` has
+5. Starting Redfin, Zillow, or Homes.com for the same subject, comp kind, and optional unit
+   group extends the logical hunt by appending its tab to `tabIds`; providers no longer
+   replace one another. A different subject, comp kind, or unit group deliberately replaces
+   the active hunt. Session starts are serialized so rapid provider clicks cannot overwrite
+   a tab recorded by the prior click.
+6. Session ends when: the user clicks **Done** on the banner or every tab in `tabIds` has
    closed (`chrome.tabs.onRemoved` drops just the closed tab from the set; the session itself
-   is removed once the set is empty), or a fresh `startCompSession` replaces it. One active
-   session at a time is deliberate — it matches how a person actually works and avoids a
-   registry of sessions to garbage-collect. `startedAt` lets the worker discard a stale
-   session (> a few hours) on the next lookup.
+   is removed once the set is empty). `startedAt` lets the worker discard a stale session
+   (> a few hours) on the next lookup.
 
 Tab-scoping matters: ordinary browsing in other tabs must keep the plain Analyze button.
 

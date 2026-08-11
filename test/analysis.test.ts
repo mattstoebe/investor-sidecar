@@ -8,8 +8,7 @@ import type { AnalysisGlobals } from '../src/analysis';
 const bareGlobals: AnalysisGlobals = {
   percentDown: 20,
   interestRate: 7,
-  propertyTaxRate: 1,
-  maxDown: null
+  propertyTaxRate: 1
 };
 
 // A globals object with realistic operating assumptions, for exercising the full P&L.
@@ -17,7 +16,6 @@ const fullGlobals: AnalysisGlobals = {
   percentDown: 20,
   interestRate: 7,
   propertyTaxRate: 1,
-  maxDown: null,
   vacancyRate: 5,
   maintenanceRate: 5,
   capExRate: 5,
@@ -84,15 +82,37 @@ describe('resolveParams', () => {
     }
   });
 
-  it('caps the down payment at maxDown', () => {
-    const result = resolveParams('$400,000', 0, {}, { ...bareGlobals, maxDown: 50000 });
+  it('accepts a dollar down payment as an alternative to percent', () => {
+    const result = resolveParams('$400,000', 0, {}, {
+      ...bareGlobals,
+      downPaymentMode: 'dollars',
+      downPaymentDollars: 50000
+    });
     expect(result.ok).toBe(true);
-    if (result.ok) expect(result.params.downPayment).toBe(50000);
+    if (result.ok) {
+      expect(result.params.downPayment).toBe(50000);
+      expect(result.params.downPaymentPercent).toBeCloseTo(12.5, 6);
+    }
+  });
+
+  it('keeps a per-house percent override when the global default uses dollars', () => {
+    const result = resolveParams('$400,000', 0, { percentDown: 25 }, {
+      ...bareGlobals,
+      downPaymentMode: 'dollars',
+      downPaymentDollars: 50000
+    });
+    expect(result.ok).toBe(true);
+    if (result.ok) {
+      expect(result.params.downPaymentMode).toBe('percent');
+      expect(result.params.downPayment).toBe(100000);
+    }
   });
 
   // MortgageCalculator throws outright if downPayment > price.
   it('never lets the down payment exceed the price', () => {
-    const result = resolveParams('$300,000', 0, { percentDown: 100 }, { ...bareGlobals, maxDown: 999999999 });
+    const result = resolveParams('$300,000', 0, {
+      downPaymentMode: 'dollars', downPaymentDollars: 999999999
+    }, bareGlobals);
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.params.downPayment).toBe(300000);
   });
@@ -268,28 +288,26 @@ describe('analyzeHouse - full operating model', () => {
     expect(atThreshold.analysis.pmi).toBe(0);
   });
 
-  // The cliff used to test the *requested* percent, so a maxDown that clamped a 25% request
-  // down to 10% of price skipped PMI on what is really a 10%-down loan.
-  it('applies PMI when maxDown clamps a nominally-20%+ down payment below the threshold', () => {
+  it('applies PMI when a dollar down payment is below the 20% threshold', () => {
     const result = analyzeHouse(
       '$400,000',
       0,
-      { monthlyRent: 2500, percentDown: 25 },
-      { ...fullGlobals, maxDown: 40000 } // 10% of price
+      { monthlyRent: 2500, downPaymentMode: 'dollars', downPaymentDollars: 40000 },
+      fullGlobals
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;
-    expect(result.analysis.params.downPaymentPercent).toBe(25);
+    expect(result.analysis.params.downPaymentPercent).toBeCloseTo(10, 6);
     expect(result.analysis.params.effectiveDownPaymentPercent).toBeCloseTo(10, 6);
     expect(result.analysis.pmi).toBeGreaterThan(0);
   });
 
-  it('leaves PMI off when maxDown does not bite', () => {
+  it('leaves PMI off when a dollar down payment reaches the threshold', () => {
     const result = analyzeHouse(
       '$400,000',
       0,
-      { monthlyRent: 2500, percentDown: 25 },
-      { ...fullGlobals, maxDown: 200000 }
+      { monthlyRent: 2500, downPaymentMode: 'dollars', downPaymentDollars: 100000 },
+      fullGlobals
     );
     expect(result.ok).toBe(true);
     if (!result.ok) return;

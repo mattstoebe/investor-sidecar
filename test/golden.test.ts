@@ -220,7 +220,7 @@ const GOLDEN: Record<string, Record<string, number | null | string>> = {
     "breakEvenOccupancy": 19.605655,
     "breakEvenRent": 549
   },
-  "maxDown clamps a 50% request to a 10% loan, and PMI keys off the clamped figure": {
+  "dollar down payment resolves to 10%, and PMI keys off the effective figure": {
     "grossMonthlyRent": 2800,
     "vacancyLoss": 0,
     "effectiveMonthlyIncome": 2800,
@@ -511,6 +511,8 @@ describe('golden: the rental model must not move', () => {
           localParams: {
             mode: null,
             percentDown: scenario.overrides.percentDown ?? null,
+            downPaymentMode: scenario.overrides.downPaymentMode ?? null,
+            downPaymentDollars: scenario.overrides.downPaymentDollars ?? null,
             interestRate: scenario.overrides.interestRate ?? null,
             price: scenario.overrides.price ?? null,
             sliderValue: scenario.overrides.monthlyRent ?? 0,

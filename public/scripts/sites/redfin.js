@@ -321,6 +321,18 @@ var RedfinAdapter = (function () {
       };
     },
 
+    /** Preserve the rendered rental price so "+" (a building-level starting price)
+     * survives the numeric detail extractor and can be rejected by the shared gate. */
+    detailCompFacts() {
+      if (!isRentalTemplate()) return null;
+      const price = document.querySelector('[data-rf-test-name="stat-price"]');
+      return {
+        amountText: P.separatedText(price?.querySelector('.statsValue') ?? price),
+        priceLabel: null,
+        soldDateText: ''
+      };
+    },
+
     findCardElements() {
       const seen = new Set();
       const out = [];

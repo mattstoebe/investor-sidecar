@@ -56,8 +56,10 @@ interface HomesSiteAdapter {
   cardInjectionTarget(el: Element): InjectionTarget;
   extractFromCard(el: Element): HouseData | null;
   compFacts(el: Element): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
+  detailCompFacts(): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
   mapPinContainer(): Element | null;
   mapClipElement(): Element | null;
+  nativeMapPopupRects(): DOMRect[];
   buildMapProjection(): {
     container: Element;
     host?: Element | null;
@@ -411,6 +413,50 @@ describe('HomesAdapter — results-page cards', () => {
     expect(HomesAdapter.compFacts(card)!.amountText).toBe('$2,300 Per Month');
   });
 
+  it('joins an exact Total Monthly Price sibling to the rental amount', () => {
+    document.body.innerHTML = `
+      <article class="search-placard for-rent-apts-mf-placard" data-pk="fl6r0zg27zyf7">
+        <div class="for-rent-apts-mf-content-container">
+          <p class="current-price">$2,100</p>
+          <p class="rent-indicator">Total Monthly Price</p>
+          <ul class="detailed-info-container"><li>2 Beds</li><li>1 Bath</li></ul>
+          <p class="address">1234 W Test Ave, Chicago, IL 60609</p>
+          <div class="placard-user-actions-container"><button class="favorite-button"></button></div>
+          <a href="/property/1234-w-test-ave-chicago-il/fl6r0zg27zyf7/"></a>
+        </div>
+      </article>`;
+
+    const card = HomesAdapter.findCardElements()[0];
+    expect(HomesAdapter.listingStatusFromCard(card)).toBe('rental');
+    expect(HomesAdapter.extractFromCard(card)?.price).toBe('$2,100 Total Monthly Price');
+    expect(HomesAdapter.compFacts(card)?.amountText).toBe('$2,100 Total Monthly Price');
+  });
+
+  it('preserves a rental range so comp validation can reject its lower bound', () => {
+    document.body.innerHTML = `
+      <article class="search-placard for-rent-apts-mf-placard" data-pk="fl6r0zg27zyf8">
+        <div class="for-rent-apts-mf-content-container">
+          <p class="current-price">$5K - $7K</p>
+          <p class="rent-indicator">Total Monthly Price</p>
+          <ul class="detailed-info-container"><li>4 Beds</li><li>3 Baths</li></ul>
+          <p class="address">5678 W Range Ave, Chicago, IL 60609</p>
+          <div class="placard-user-actions-container"><button class="favorite-button"></button></div>
+          <a href="/property/5678-w-range-ave-chicago-il/fl6r0zg27zyf8/"></a>
+        </div>
+      </article>`;
+
+    const card = HomesAdapter.findCardElements()[0];
+    expect(HomesAdapter.compFacts(card)?.amountText).toBe('$5K - $7K Total Monthly Price');
+  });
+
+  it('does not join an unrelated sibling label to a bare price', () => {
+    document.body.innerHTML = cardHtml({
+      pk: 'vff9j5680b68m', price: '$210,000', address: '1234 W Sale Ave, Chicago, IL 60609', facts: ['2 Beds', '1 Bath']
+    }).replace('</p>', '</p><p class="rent-indicator">Estimated payment</p>');
+    const card = HomesAdapter.findCardElements()[0];
+    expect(HomesAdapter.compFacts(card)?.amountText).toBe('$210,000');
+  });
+
   it('does not mistake “SOLD As-Is” marketing copy for a sold listing', () => {
     document.body.innerHTML = cardHtml({
       pk: 'kzkds44knlm8c', price: '$299,900', address: '4158 S Campbell Ave, Chicago, IL 60632',
@@ -564,6 +610,26 @@ describe('HomesAdapter — detail page', () => {
     expect(HomesAdapter.isRentalDetailPage()).toBe(true);
   });
 
+  it('recognizes Total Monthly Price on rental details and preserves it for comp validation', () => {
+    document.body.innerHTML = detailHtml({
+      price: '$2,300', street: '5852 S Prairie Ave Unit 2', beds: '3', baths: '2', sqft: '1,250',
+      rentLabel: 'Total Monthly Price', ldJson: AMUR_LD
+    });
+    expect(HomesAdapter.isRentalDetailPage()).toBe(true);
+    expect(HomesAdapter.detailCompFacts()).toMatchObject({
+      amountText: '$2,300 Total Monthly Price'
+    });
+  });
+
+  it('rejoins the rendered amount and monthly label for detail comp validation', () => {
+    document.body.innerHTML = detailHtml({
+      price: '$2,999+', street: '211 N Harbor Dr Unit 2007', beds: '1', baths: '1', sqft: '--',
+      rentLabel: 'Per Month', ldJson: AMUR_LD
+    });
+    expect(HomesAdapter.extractFromDetailPage()!.price).toBe('615000');
+    expect(HomesAdapter.detailCompFacts()!.amountText).toBe('$2,999+ Per Month');
+  });
+
   it('does not mistake a normal detail price block for a rental', () => {
     document.body.innerHTML = detailHtml({
       price: '$615,000', street: '2200 Amur Dr Unit B35', beds: '4', baths: '2.5', sqft: '2,282', ldJson: AMUR_LD
@@ -679,6 +745,27 @@ describe('HomesAdapter — map popup card', () => {
     expect(extra.isCompEligible('sold')).toBe(false);
   });
 
+  it('rejoins a map popup price with its separate Total Monthly Price label', () => {
+    document.body.innerHTML = `
+      <div class="gm-style-iw"><div class="click-card-container">
+        <a href="/property/5852-s-prairie-ave-chicago-il-unit-2/fl6r0zg27zyf6/" data-pk="fl6r0zg27zyf6">
+          <div class="top-line-container"><button class="favorite-button"></button><p class="property-price">$2,300</p></div>
+          <p class="price-frequency">Total Monthly Price</p>
+          <ul class="property-info-container"><li>3 Beds</li><li>2 Baths</li></ul>
+          <p class="property-address">5852 S Prairie Ave Unit 2</p><p class="property-city-state-zip">Chicago, IL 60637</p>
+        </a>
+      </div></div>`;
+
+    const extra = HomesAdapter.extraInjectionTargets()[0];
+    const house = extra.extract();
+    expect(house).not.toBeNull();
+    expect(house!.price).toBe('$2,300 Total Monthly Price');
+    expect(extra.compFacts()).toMatchObject({ amountText: '$2,300 Total Monthly Price' });
+    expect(extra.listingStatus()).toBe('rental');
+    expect(extra.isCompEligible('rent')).toBe(true);
+    expect(extra.isCompEligible('sold')).toBe(false);
+  });
+
   it('joins a map popup to its marker coordinates by property key', () => {
     document.body.innerHTML = `
       <div>
@@ -720,11 +807,23 @@ describe('HomesAdapter — map projection', () => {
     const projection = HomesAdapter.buildMapProjection()!;
     expect(projection).not.toBeNull();
     expect(projection.clip).toMatchObject({ left: 500, top: 100, width: 1000, height: 800 });
+    // Google's zero-height marker slot suppresses arbitrary children, so Sidecar pins
+    // stay on the real map pane and content.js handles open-popup overlap.
     expect(projection.host).toBe(document.getElementById('map'));
     expect(projection.anchor).toEqual({ dx: 14.5, dy: 40 });
     const projected = HomesAdapter.projectPoint(projection, 30.2, -97.8)!;
     expect(projected.x).toBeCloseTo(100, 4);
     expect(projected.y).toBeCloseTo(700, 4);
+  });
+
+  it('owns the Google info-window selector and exposes popup geometry to the shared driver', () => {
+    document.body.innerHTML = '<div class="gm-style-iw"></div><div class="unrelated-popup"></div>';
+    mockRect(document.querySelector('.gm-style-iw')!, 300, 200, 240, 150);
+    mockRect(document.querySelector('.unrelated-popup')!, 0, 0, 100, 100);
+
+    expect(HomesAdapter.nativeMapPopupRects()).toEqual([
+      expect.objectContaining({ left: 300, top: 200, width: 240, height: 150 })
+    ]);
   });
 });
 

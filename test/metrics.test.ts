@@ -35,6 +35,12 @@ describe('metric registry', () => {
     expect(new Set(ids).size).toBe(ids.length);
   });
 
+  it('explains how every metric is calculated', () => {
+    for (const key of METRIC_KEYS) {
+      expect(METRICS[key].formula.trim(), `${key} has no formula`).not.toBe('');
+    }
+  });
+
   /**
    * Per mode, against that mode's own analysis. A flat sweep of every key over a rental would
    * hand a flip metric a shape it was never typed against -- which is the exact confusion the
@@ -176,6 +182,21 @@ describe('migrateGlobalParams', () => {
     const migrated = migrateGlobalParams({ percentDown: 25 });
     expect(migrated.cardMetrics.rental).toEqual(DEFAULT_CARD_METRICS);
     expect(migrated.insuranceRate).toBe(DEFAULT_GLOBAL_PARAMETERS.insuranceRate);
+  });
+
+  it('defaults or repairs the persisted panel font size', () => {
+    expect(migrateGlobalParams({}).fontSize).toBe('standard');
+    expect(migrateGlobalParams({ fontSize: 'large' }).fontSize).toBe('large');
+    expect(migrateGlobalParams({ fontSize: 'huge' as never }).fontSize).toBe('standard');
+  });
+
+  it('removes the legacy max-cash cap and validates the down-payment input mode', () => {
+    const migrated = migrateGlobalParams({
+      maxDown: 5000,
+      downPaymentMode: 'not-a-mode'
+    } as never);
+    expect(migrated.downPaymentMode).toBe('percent');
+    expect(migrated).not.toHaveProperty('maxDown');
   });
 
   it('repairs an unusable stored metric selection', () => {
