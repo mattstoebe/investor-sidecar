@@ -489,7 +489,24 @@ const StorageManager = {
       if (!response?.ok) {
         return { ok: false, reason: response?.reason || 'Extension did not confirm the save.' };
       }
-      return { ok: true, added: response.added };
+      // A detail page carries the richer facts (tax history, HOA, coordinates, etc.).
+      // processPage may have tried to merge them immediately before this save, while the
+      // house was still untracked, so retry only after addHouse has committed the record.
+      // Results-page cards have no `details` object and deliberately skip this step.
+      let enriched = Boolean(response.enriched);
+      if (houseData.details) {
+        try {
+          const enrichment = await chrome.runtime.sendMessage({
+            action: 'enrichHouseFromPage', house: houseData
+          });
+          enriched = enrichment?.ok === true && enrichment?.enriched === true;
+        } catch {
+          // The house is already safely stored. A transient follow-up failure must not
+          // turn a successful add into an error (the open detail page can retry later).
+          enriched = false;
+        }
+      }
+      return { ok: true, added: response.added, enriched };
     } catch (error) {
       return { ok: false, reason: `Couldn't save: ${error?.message || 'extension not responding'}` };
     }

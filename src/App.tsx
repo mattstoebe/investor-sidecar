@@ -1,7 +1,6 @@
 import { useState, useEffect, useMemo, useCallback } from 'react'
 import type { DownPaymentMode } from './analysis';
-import { buildWorkbook } from './export';
-import type { ExportSheet, FormulaCell, WorkbookCell } from './export';
+import { buildAnalysisReportExcelJs, buildAnalysisReportXlsx } from './report-workbook';
 import {
   METRICS,
 } from './metrics';
@@ -623,51 +622,26 @@ function Title() {
 
         const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
 
-        // Same analysis the cards render from, so the spreadsheet can never show numbers
-        // that disagree with what's on screen -- now per strategy, because a flip and a
-        // rental do not share a column set.
-        const workbook = buildWorkbook(houses, globalParams);
-
-        // Loaded on demand: xlsx is ~280 kB and is only needed the moment someone actually
-        // exports, whereas the panel is opened and closed constantly.
-        const { utils: XLSXUtils, writeFile } = await import('xlsx');
-
-        const wb = XLSXUtils.book_new();
-        const isFormula = (cell: WorkbookCell): cell is FormulaCell =>
-          typeof cell === 'object' && cell !== null && 'formula' in cell;
-        const excelCell = (cell: WorkbookCell) => {
-          if (!isFormula(cell)) return cell;
-          return {
-            f: cell.formula.replace(/^=/, ''),
-            t: cell.resultType === 'string' ? 's' : 'n',
-            v: cell.resultType === 'string' ? '' : 0,
-            z: cell.numberFormat
-          };
-        };
-        const addSheet = (sheet: ExportSheet) => {
-          const rows = [sheet.headers, ...sheet.rows.map((row) => row.map(excelCell))];
-          const ws = XLSXUtils.aoa_to_sheet(rows as unknown[][]);
-          ws['!cols'] = sheet.widths.map((wch) => ({ wch }));
-          ws['!autofilter'] = {
-            ref: `A1:${XLSXUtils.encode_col(sheet.headers.length - 1)}${sheet.rows.length + 1}`
-          };
-
-          const urlColumn = sheet.headers.findIndex((header) => header.endsWith('URL'));
-          if (urlColumn >= 0) {
-            for (let index = 0; index < sheet.rows.length; index += 1) {
-              const url = sheet.rows[index][urlColumn];
-              if (typeof url !== 'string' || !url) continue;
-              const ref = XLSXUtils.encode_cell({ r: index + 1, c: urlColumn });
-              if (ws[ref]) ws[ref].l = { Target: url };
-            }
-          }
-
-          XLSXUtils.book_append_sheet(wb, ws, sheet.name);
-        };
-
-        addSheet(workbook.houses);
-        addSheet(workbook.comps);
-        writeFile(wb, `investor-sidecar-${timestamp}.xlsx`, { cellStyles: true });
+        // Spreadsheet dependencies are loaded only when the user exports. ExcelJS is the
+        // final writer because the legacy SheetJS community writer drops authored styles.
+        const [{ utils: XLSXUtils }, ExcelJS] = await Promise.all([
+          import('xlsx'),
+          import('exceljs')
+        ]);
+        const model = buildAnalysisReportXlsx(XLSXUtils, houses, globalParams);
+        const workbook = buildAnalysisReportExcelJs(ExcelJS, XLSXUtils, model);
+        const buffer = await workbook.xlsx.writeBuffer();
+        const blob = new Blob([buffer as BlobPart], {
+          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+        });
+        const url = URL.createObjectURL(blob);
+        const download = document.createElement('a');
+        download.href = url;
+        download.download = `investor-sidecar-${timestamp}.xlsx`;
+        document.body.appendChild(download);
+        download.click();
+        download.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
         setExportState('idle');
       } catch (error) {
         console.error('Export to Excel failed:', error);

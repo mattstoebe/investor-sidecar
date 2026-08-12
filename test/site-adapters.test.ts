@@ -596,6 +596,39 @@ describe('ZillowAdapter - detail page', () => {
     expect(h.longitude).toBeCloseTo(-122.3421, 3);
   });
 
+  it('uses geo from an ld+json listing only when it identifies this zpid', () => {
+    document.getElementById('__NEXT_DATA__')!.remove();
+    document.querySelector('script[type="application/ld+json"]')!.textContent = JSON.stringify({
+      '@graph': [{
+        '@type': 'RealEstateListing',
+        url: 'https://www.zillow.com/homedetails/1615-N-196th-Pl/48703301_zpid/',
+        offers: { price: 774950 },
+        geo: { latitude: 47.7715, longitude: -122.3421 }
+      }]
+    });
+
+    const h = ZillowAdapter.extractFromDetailPage()!;
+    expect(h.latitude).toBeCloseTo(47.7715, 3);
+    expect(h.longitude).toBeCloseTo(-122.3421, 3);
+  });
+
+  it('extracts HOA from a labelled fact row when the facts module is absent', () => {
+    document.querySelector('[data-testid="facts-and-features-module"]')!.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+      <ul data-testid="fact-category"><li>Monthly HOA fee: $425/month</li></ul>
+    `);
+    expect(ZillowAdapter.extractFromDetailPage()!.hoa).toBe(425);
+  });
+
+  it('falls back to the monthly HOA payment input when facts omit the fee', () => {
+    document.querySelector('[data-testid="facts-and-features-module"]')!.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+      <label for="hoa-input">HOA fees (dollars per month)</label>
+      <input id="hoa-input" value="310">
+    `);
+    expect(ZillowAdapter.extractFromDetailPage()!.hoa).toBe(310);
+  });
+
   it('never splices latitude and longitude from different objects', () => {
     document.getElementById('__NEXT_DATA__')!.textContent = JSON.stringify({
       zpid: 48703301,

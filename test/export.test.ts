@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildWorkbook } from '../src/export';
-import type { FormulaCell } from '../src/export';
+import type { FormulaCell, HyperlinkCell } from '../src/export';
 import { DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { Comp, GlobalParameters, House } from '../src/App';
 
@@ -30,6 +30,13 @@ const at = (headers: string[], row: unknown[], header: string) => row[headers.in
 const asFormula = (value: unknown): FormulaCell => {
   expect(value).toMatchObject({ formula: expect.stringMatching(/^=/) });
   return value as FormulaCell;
+};
+const asHyperlink = (value: unknown): HyperlinkCell => {
+  expect(value).toMatchObject({
+    text: expect.any(String),
+    hyperlink: expect.stringMatching(/^https:\/\//)
+  });
+  return value as HyperlinkCell;
 };
 
 describe('two-sheet Excel model', () => {
@@ -107,6 +114,20 @@ describe('two-sheet Excel model', () => {
     expect(asFormula(at(workbook.comps.headers, sale, 'Subject Address')).resultType).toBe('string');
     expect(asFormula(at(workbook.comps.headers, sale, 'Subject Price')).formula).toContain("'Houses'!");
     expect(asFormula(at(workbook.comps.headers, rent, 'Amount Delta %')).numberFormat).toBe('0.0%');
+  });
+
+  it('embeds clickable listing links in each comparable address and link cell', () => {
+    const workbook = buildWorkbook([house('a', {
+      comps: [comp('rent', 'r1', 2900)]
+    })], globals);
+    const row = workbook.comps.rows[0];
+    const address = asHyperlink(at(workbook.comps.headers, row, 'Comp Address'));
+    const listing = asHyperlink(at(workbook.comps.headers, row, 'Comp URL'));
+
+    expect(address.text).toBe('r1 Comp St');
+    expect(address.hyperlink).toBe('https://www.redfin.com/home/r1');
+    expect(listing.text).toBe('Open listing ↗');
+    expect(listing.hyperlink).toBe(address.hyperlink);
   });
 
   it('exports grouped gross rent and compares a scoped comp to its unit layout', () => {

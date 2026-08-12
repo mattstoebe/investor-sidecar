@@ -109,8 +109,24 @@ describe('HouseCard', () => {
       'Location unavailable. Try Enrich to capture it from Zillow.'
     );
     expect(unavailable).toHaveAttribute('aria-describedby', screen.getByRole('tooltip').id);
-    expect(screen.getByLabelText(/Enrich .* from Zillow/i))
-      .toHaveAttribute('title', expect.stringMatching(/capture its map location/i));
+    const enrich = screen.getByLabelText(/Enrich .* from Zillow/i);
+    fireEvent.focus(enrich);
+    expect(screen.getByTestId('enrichment-tooltip')).toHaveTextContent('Enrich');
+  });
+
+  it('replaces the enrichment action with a checkmark and Enriched tooltip when complete', () => {
+    render(
+      <HouseCard
+        house={house({ details: { enrichedAt: 1234 } })}
+        globalParams={globalParams}
+      />
+    );
+
+    expect(screen.queryByLabelText(/Enrich .* from/i)).not.toBeInTheDocument();
+    const complete = screen.getByLabelText(/Enriched 123 Example St/i);
+    expect(complete).toHaveAttribute('role', 'status');
+    fireEvent.focus(complete);
+    expect(screen.getByTestId('enrichment-tooltip')).toHaveTextContent('Enriched');
   });
 
   // The regression that made houses silently vanish from the panel.

@@ -58,6 +58,7 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
   const mapLocationAvailable = houseHasMapCoordinates(house);
+  const enrichmentComplete = Boolean(house.details?.enrichedAt && mapLocationAvailable);
   useEffect(() => {
     if (highlighted) cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlighted]);
@@ -656,25 +657,35 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
             </svg>
           </button>
         </BoundedTooltip>
-        <button
-          type="button"
-          aria-label={`Enrich ${house.address || 'house'} from ${SITE_NAMES[house.source ?? 'redfin']}`}
-          title={!mapLocationAvailable
-            ? `Open ${SITE_NAMES[house.source ?? 'redfin']} to enrich this house and capture its map location`
-            : house.details?.enrichedAt
-            ? `Refresh enrichment from ${SITE_NAMES[house.source ?? 'redfin']} (last updated ${new Date(house.details.enrichedAt).toLocaleString()})`
-            : `Open ${SITE_NAMES[house.source ?? 'redfin']} and enrich this house`}
-          className={`rounded p-1.5 transition-colors ${
-            house.details?.enrichedAt
-              ? 'text-emerald-600 hover:bg-emerald-50 dark:text-emerald-400 dark:hover:bg-emerald-950'
-              : 'text-violet-500 hover:bg-violet-50 hover:text-violet-600 dark:hover:bg-violet-950'
-          }`}
-          onClick={() => window.open(house.url, '_blank')}
+        <BoundedTooltip
+          label={enrichmentComplete ? 'Enriched' : 'Enrich'}
+          content={enrichmentComplete ? 'Enriched' : 'Enrich'}
+          testId="enrichment-tooltip"
         >
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m12 3 1.15 3.35L16.5 7.5l-3.35 1.15L12 12l-1.15-3.35L7.5 7.5l3.35-1.15L12 3Zm6 9 .8 2.2L21 15l-2.2.8L18 18l-.8-2.2L15 15l2.2-.8L18 12ZM6.5 13l1.05 2.95L10.5 17l-2.95 1.05L6.5 21l-1.05-2.95L2.5 17l2.95-1.05L6.5 13Z" />
-          </svg>
-        </button>
+          {enrichmentComplete ? (
+            <span
+              role="status"
+              tabIndex={0}
+              aria-label={`Enriched ${house.address || 'house'}`}
+              className="rounded p-1.5 text-emerald-600 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500 dark:text-emerald-400"
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="m5 12 4 4L19 6" />
+              </svg>
+            </span>
+          ) : (
+            <button
+              type="button"
+              aria-label={`Enrich ${house.address || 'house'} from ${SITE_NAMES[house.source ?? 'redfin']}`}
+              className="rounded p-1.5 text-violet-500 transition-colors hover:bg-violet-50 hover:text-violet-600 dark:hover:bg-violet-950"
+              onClick={() => window.open(house.url, '_blank')}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m12 3 1.15 3.35L16.5 7.5l-3.35 1.15L12 12l-1.15-3.35L7.5 7.5l3.35-1.15L12 3Zm6 9 .8 2.2L21 15l-2.2.8L18 18l-.8-2.2L15 15l2.2-.8L18 12ZM6.5 13l1.05 2.95L10.5 17l-2.95 1.05L6.5 21l-1.05-2.95L2.5 17l2.95-1.05L6.5 13Z" />
+              </svg>
+            </button>
+          )}
+        </BoundedTooltip>
         <button
           type="button"
           aria-label={`Open listing on ${SITE_NAMES[house.source ?? 'redfin']}`}

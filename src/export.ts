@@ -9,7 +9,13 @@ export interface FormulaCell {
   numberFormat?: string;
 }
 
-export type WorkbookCell = string | number | null | FormulaCell;
+export interface HyperlinkCell {
+  text: string;
+  hyperlink: string;
+  tooltip?: string;
+}
+
+export type WorkbookCell = string | number | null | FormulaCell | HyperlinkCell;
 
 export interface ExportSheet {
   name: 'Houses' | 'House Comps';
@@ -28,6 +34,52 @@ const formula = (
   numberFormat?: string,
   resultType: 'number' | 'string' = 'number'
 ): FormulaCell => ({ formula: value, numberFormat, resultType });
+
+const safeHttpUrl = (value: string | null | undefined): string | null => {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+};
+
+const hyperlink = (
+  text: string,
+  target: string | null | undefined,
+  tooltip: string,
+  fallback = text
+): string | HyperlinkCell => {
+  const safeTarget = safeHttpUrl(target);
+  return safeTarget ? { text, hyperlink: safeTarget, tooltip } : fallback;
+};
+
+export const isFormulaCell = (cell: WorkbookCell): cell is FormulaCell =>
+  typeof cell === 'object' && cell !== null && 'formula' in cell;
+
+export const isHyperlinkCell = (cell: WorkbookCell): cell is HyperlinkCell =>
+  typeof cell === 'object' && cell !== null && 'hyperlink' in cell;
+
+export const workbookCellToXlsx = (cell: WorkbookCell) => {
+  if (isFormulaCell(cell)) {
+    return {
+      f: cell.formula.replace(/^=/, ''),
+      t: cell.resultType === 'string' ? 's' : 'n',
+      v: cell.resultType === 'string' ? '' : 0,
+      z: cell.numberFormat
+    };
+  }
+  if (isHyperlinkCell(cell)) {
+    return {
+      t: 's',
+      v: cell.text,
+      l: { Target: cell.hyperlink, Tooltip: cell.tooltip },
+      s: { font: { color: { rgb: '0563C1' }, underline: true } }
+    };
+  }
+  return cell;
+};
 
 const numberFromText = (value: string | number | null | undefined): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -207,7 +259,11 @@ function houseRow(house: House, globals: GlobalParameters, row: number): Workboo
     ? local?.downPaymentDollars ?? globals.downPaymentDollars
     : localOrGlobal(house, globals, 'percentDown', 'percentDown');
   const base: WorkbookCell[] = [
-    houseKey(house), house.address || '', house.source ?? 'redfin', house.url || '', strategy,
+    houseKey(house),
+    hyperlink(house.address || '', house.url, `Open this property on ${house.source ?? 'the listing site'}`),
+    house.source ?? 'redfin',
+    hyperlink('Open listing ↗', house.url, `Open this property on ${house.source ?? 'the listing site'}`, house.url || ''),
+    strategy,
     details?.enrichedAt ? new Date(details.enrichedAt).toISOString() : '',
     details?.listingStatus ?? '', details?.propertyType ?? '', details?.yearBuilt ?? null,
     numberFromText(house.beds), numberFromText(house.baths), numberFromText(house.sqft),
@@ -269,9 +325,12 @@ function compRow(house: House, comp: Comp, row: number): WorkbookCell[] {
     unitGroup ? rentUnitGroupLabel(unitGroup) : '',
     unitGroup?.quantity ?? null,
     comp.listingStatus ?? (comp.kind === 'sold' ? 'Sold' : 'Rental'),
-    comp.source, comp.propertyID, comp.address, comp.amount, comp.amountLabel,
+    comp.source, comp.propertyID,
+    hyperlink(comp.address || 'Open comparable', comp.url, `Open this comparable on ${comp.source}`),
+    comp.amount, comp.amountLabel,
     numberFromText(comp.beds), numberFromText(comp.baths), numberFromText(comp.sqft),
-    comp.soldDate ?? '', new Date(comp.capturedAt).toISOString(), comp.url,
+    comp.soldDate ?? '', new Date(comp.capturedAt).toISOString(),
+    hyperlink('Open listing ↗', comp.url, `Open this comparable on ${comp.source}`, comp.url),
     subjectLookup('Purchase Price', '$#,##0'),
     unitGroup ? unitGroup.monthlyRent : subjectLookup('Monthly Rent', '$#,##0'),
     formula(`=IFERROR(${amountRef}/${sqftRef},"")`, '$0.00'),

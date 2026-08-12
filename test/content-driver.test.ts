@@ -43,7 +43,7 @@ interface Driver {
   installMapPinInterceptors(): void;
   sendMessageCalls: Array<Record<string, unknown>>;
   StorageManager: {
-    saveHouse(house: unknown): Promise<{ ok: boolean; reason?: string; added?: boolean }>;
+    saveHouse(house: unknown): Promise<{ ok: boolean; reason?: string; added?: boolean; enriched?: boolean }>;
   };
   buildComp(
     houseData: unknown,
@@ -973,6 +973,47 @@ describe('property-id guard', () => {
       }
       expect((await d.StorageManager.saveHouse({})).ok).toBe(false);
     }
+  });
+
+  it('retries detail-page enrichment after the new house exists in storage', async () => {
+    const d = loadDriver(
+      { matchesHost: () => true },
+      1,
+      (message) => message.action === 'enrichHouseFromPage'
+        ? { ok: true, enriched: true }
+        : { ok: true, added: true }
+    );
+
+    const result = await d.StorageManager.saveHouse({
+      source: 'zillow', propertyID: '48703301', latitude: 47.77, longitude: -122.34,
+      hoa: 85, details: { propertyType: 'Condo' }
+    });
+
+    expect(d.sendMessageCalls.map((message) => message.action)).toEqual([
+      'addHouse', 'enrichHouseFromPage'
+    ]);
+    expect(result).toMatchObject({ ok: true, added: true, enriched: true });
+  });
+
+  it('does not run detail enrichment for a results-page card capture', async () => {
+    const d = loadDriver({ matchesHost: () => true });
+    await d.StorageManager.saveHouse({ source: 'zillow', propertyID: '48703301' });
+    expect(d.sendMessageCalls.map((message) => message.action)).toEqual(['addHouse']);
+  });
+
+  it('keeps a successful add successful when the follow-up enrichment call fails', async () => {
+    const d = loadDriver(
+      { matchesHost: () => true },
+      1,
+      (message) => {
+        if (message.action === 'enrichHouseFromPage') throw new Error('worker restarted');
+        return { ok: true, added: true };
+      }
+    );
+
+    await expect(d.StorageManager.saveHouse({
+      source: 'zillow', propertyID: '48703301', details: { propertyType: 'Condo' }
+    })).resolves.toMatchObject({ ok: true, added: true, enriched: false });
   });
 });
 

@@ -205,7 +205,10 @@ describe('numeric input typing', () => {
     expect(screen.getByText(/\$80,000 · 20\.0%/)).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId('down-payment-mode-dollars'));
+    expect(screen.getByTestId('down-payment-mode-dollars')).toHaveClass('bg-blue-600', 'text-white');
     const dollars = screen.getByTestId('down-payment-dollars') as HTMLInputElement;
+    expect(dollars).not.toBeDisabled();
+    expect(dollars).toHaveClass('bg-white', 'text-gray-900');
     expect(dollars.value).toBe('$80,000');
     expect(screen.getByText('$320,000')).toBeInTheDocument();
 

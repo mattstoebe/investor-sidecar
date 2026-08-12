@@ -31,3 +31,7 @@ investor-sidecar-*/
 *.njsproj
 *.sln
 *.sw?
+
+outputs/*
+docs/*
+store/*

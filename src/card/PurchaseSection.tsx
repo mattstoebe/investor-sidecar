@@ -74,7 +74,7 @@ export default function PurchaseSection({
                 data-testid={`down-payment-mode-${inputMode}`}
                 aria-pressed={resolvedDownPaymentMode === inputMode}
                 className={`min-w-8 rounded px-2 py-1 text-xs font-medium ${resolvedDownPaymentMode === inputMode
-                  ? 'bg-white text-gray-800 shadow-sm dark:bg-gray-700 dark:text-gray-100'
+                  ? 'bg-blue-600 text-white shadow-sm dark:bg-blue-500 dark:text-white'
                   : 'text-gray-500 dark:text-gray-400'}`}
                 onClick={() => changeDownPaymentMode(inputMode)}
               >
@@ -97,7 +97,8 @@ export default function PurchaseSection({
               data-testid="down-payment-dollars"
               type="text"
               inputMode="decimal"
-              className={`w-28 rounded border p-1 text-right text-sm text-gray-700 dark:bg-gray-700 dark:text-gray-300 ${localDownPaymentDollars !== null
+              aria-label="Down payment cash amount"
+              className={`w-28 rounded border bg-white p-1 text-right text-sm text-gray-900 focus:border-blue-500 focus:outline-none focus:ring-1 focus:ring-blue-500 dark:bg-gray-700 dark:text-gray-100 ${localDownPaymentDollars !== null
                 ? 'border-blue-400 dark:border-blue-500'
                 : 'border-gray-300 dark:border-gray-600'}`}
               placeholder={`$${globalParams.downPaymentDollars.toLocaleString()}`}
