@@ -1,20 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { utils as XLSXUtils, write as xlsxWrite, read as xlsxRead } from 'xlsx';
-import { buildWorkbook } from '../src/export';
-import type { ExportSheet, FormulaCell, WorkbookCell } from '../src/export';
+import { buildWorkbook, workbookCellToXlsx } from '../src/export';
+import type { ExportSheet } from '../src/export';
 import { DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { Comp, House } from '../src/App';
 
-const isFormula = (cell: WorkbookCell): cell is FormulaCell =>
-  typeof cell === 'object' && cell !== null && 'formula' in cell;
-
 const append = (wb: ReturnType<typeof XLSXUtils.book_new>, sheet: ExportSheet) => {
-  const rows = [sheet.headers, ...sheet.rows.map((row) => row.map((cell) => isFormula(cell) ? {
-    f: cell.formula.replace(/^=/, ''),
-    t: cell.resultType === 'string' ? 's' : 'n',
-    v: cell.resultType === 'string' ? '' : 0,
-    z: cell.numberFormat
-  } : cell))];
+  const rows = [sheet.headers, ...sheet.rows.map((row) => row.map(workbookCellToXlsx))];
   XLSXUtils.book_append_sheet(wb, XLSXUtils.aoa_to_sheet(rows as unknown[][]), sheet.name);
 };
 
@@ -51,6 +43,14 @@ describe('xlsx round trip through SheetJS', () => {
 
     const comps = reread.Sheets['House Comps'];
     const subjectColumn = model.comps.headers.indexOf('Subject Address');
+    const compAddressColumn = model.comps.headers.indexOf('Comp Address');
+    const compUrlColumn = model.comps.headers.indexOf('Comp URL');
     expect(comps[XLSXUtils.encode_cell({ r: 1, c: subjectColumn })].f).toContain('INDEX(');
+    expect(comps[XLSXUtils.encode_cell({ r: 1, c: compAddressColumn })].v).toBe('2 Comp St');
+    expect(comps[XLSXUtils.encode_cell({ r: 1, c: compAddressColumn })].l.Target)
+      .toBe('https://www.zillow.com/homedetails/comp-1');
+    expect(comps[XLSXUtils.encode_cell({ r: 1, c: compUrlColumn })].v).toBe('Open listing ↗');
+    expect(comps[XLSXUtils.encode_cell({ r: 1, c: compUrlColumn })].l.Target)
+      .toBe('https://www.zillow.com/homedetails/comp-1');
   });
 });

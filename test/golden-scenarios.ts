@@ -7,7 +7,7 @@ import type { AnalysisGlobals, AnalysisOverrides } from '../src/analysis';
  * scenarios have to outlive the call signature.
  *
  * Chosen to straddle every branch in resolveParams/analyzeHouse: no rent, no loan, no cash
- * invested, the PMI threshold on both sides, the maxDown clamp, rent-scaled expenses on and
+ * invested, the PMI threshold in both percent and dollar modes, rent-scaled expenses on and
  * off, and the two failure paths.
  */
 export interface GoldenScenario {
@@ -65,11 +65,11 @@ export const SCENARIOS: GoldenScenario[] = [
     globals: { propertyTaxRate: 1.2 }
   },
   {
-    name: 'maxDown clamps a 50% request to a 10% loan, and PMI keys off the clamped figure',
+    name: 'dollar down payment resolves to 10%, and PMI keys off the effective figure',
     price: '$425,000',
     hoa: 0,
-    overrides: { monthlyRent: 2800, percentDown: 50 },
-    globals: { propertyTaxRate: 1.2, maxDown: 42500, pmiRate: 0.5 }
+    overrides: { monthlyRent: 2800, downPaymentMode: 'dollars', downPaymentDollars: 42500 },
+    globals: { propertyTaxRate: 1.2, pmiRate: 0.5 }
   },
   {
     name: 'zero down and zero closing costs -- nothing invested, so no cash-on-cash',

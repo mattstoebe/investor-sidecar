@@ -73,6 +73,33 @@ var ZillowAdapter = (function () {
     return walkScoped(data);
   }
 
+  /** A newer Zillow template can put the subject geo in its scoped ld+json listing. */
+  function geoFromLdJson(propertyID) {
+    if (!propertyID) return null;
+    for (const script of document.querySelectorAll('script[type="application/ld+json"]')) {
+      let parsed;
+      try {
+        parsed = JSON.parse(script.textContent);
+      } catch {
+        continue;
+      }
+      const candidates = Array.isArray(parsed)
+        ? parsed
+        : (Array.isArray(parsed?.['@graph']) ? parsed['@graph'] : [parsed]);
+      for (const candidate of candidates) {
+        const identity = String(candidate?.url ?? candidate?.['@id'] ?? '');
+        if (!identity.includes(`${propertyID}_zpid`)) continue;
+        const latitude = Number(candidate?.geo?.latitude);
+        const longitude = Number(candidate?.geo?.longitude);
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) continue;
+        if (Math.abs(latitude) > 90 || Math.abs(longitude) > 180) continue;
+        if (latitude === 0 && longitude === 0) continue;
+        return { latitude, longitude };
+      }
+    }
+    return null;
+  }
+
   /**
    * Geo for a results-page card, from the search payload embedded in __NEXT_DATA__.
    *
@@ -322,6 +349,40 @@ var ZillowAdapter = (function () {
     return pairs.slice(0, 100);
   }
 
+  function zillowHoaAmount(extraFacts) {
+    const modules = [
+      document.querySelector('[data-testid="facts-and-features-module"]'),
+      document.querySelector('[data-testid="facts-and-features"]')
+    ].filter(Boolean);
+    for (const module of modules) {
+      const amount = P.parseHoa(module.textContent);
+      if (amount !== null) return amount;
+    }
+
+    // Fact rows have already proved their subject with the label, so their value may be
+    // a bare "$425/month" and can safely use the money parser instead of parseHoa.
+    const hoaFact = extraFacts.find((entry) =>
+      /^(?:monthly\s+)?hoa(?:\s+(?:fee|fees|due|dues|assessment|assessments))?$/i.test(entry.label)
+    );
+    const factAmount = P.parseMoneyAmount(hoaFact?.value);
+    if (factAmount !== null) return factAmount;
+
+    // Payment breakdown exposes the listing HOA as a monthly input on templates where
+    // Facts & features omits it. Scope the fallback to an explicitly HOA-labelled input.
+    for (const input of document.querySelectorAll('input')) {
+      const associatedLabel = input.id
+        ? [...document.querySelectorAll('label')].find((candidate) => candidate.htmlFor === input.id)
+        : null;
+      const label = input.getAttribute('aria-label')
+        ?? associatedLabel?.textContent
+        ?? '';
+      if (!/hoa/i.test(label) || !/(?:month|monthly|\/mo)/i.test(label)) continue;
+      const amount = P.parseMoneyAmount(input.value);
+      if (amount !== null) return amount;
+    }
+    return null;
+  }
+
   function zillowTaxDetails(extraFacts) {
     const history = [];
     for (const table of document.querySelectorAll('table')) {
@@ -504,15 +565,9 @@ var ZillowAdapter = (function () {
         ? titleAddress
         : h1;
 
-      // HOA lives in the facts-and-features module; scan its text rather than
-      // depending on a specific row structure.
-      // "facts-and-features-module" on the standard template, "facts-and-features" on
-      // showcase pages.
-      const factsModule = document.querySelector('[data-testid="facts-and-features-module"]')
-        ?? document.querySelector('[data-testid="facts-and-features"]');
-      const hoa = factsModule ? P.parseHoa(factsModule.textContent) : null;
-
-      const geo = geoFromNextData(propertyID);
+      const details = zillowListingDetails();
+      const hoa = zillowHoaAmount(details.extraFacts ?? []);
+      const geo = geoFromNextData(propertyID) ?? geoFromLdJson(propertyID);
 
       if (!address || !price) return null;
 
@@ -528,8 +583,15 @@ var ZillowAdapter = (function () {
         latitude: geo?.latitude ?? null,
         longitude: geo?.longitude ?? null,
         hoa,
-        details: zillowListingDetails()
+        details
       };
+    },
+
+    /** Zillow's ld+json rental price is a bare number; retain the rendered /mo and +. */
+    detailCompFacts() {
+      const price = document.querySelector('[data-testid="price"]')?.textContent?.trim() ?? null;
+      if (!/(?:\/\s*mo|per\s+month)/i.test(price ?? '')) return null;
+      return { amountText: price, priceLabel: null, soldDateText: '' };
     },
 
     /** Results-page cards are <article id="zpid_NNNN">; [data-test="property-card"] matched nothing. */

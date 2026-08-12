@@ -206,12 +206,28 @@ describe('parseCompAmount', () => {
     expect(P.parseCompAmount('$2,100/mo')).toEqual({ amount: 2100, monthly: true, approximate: false });
   });
 
+  it('parses Homes.com Total Monthly Price as an exact rent', () => {
+    expect(P.parseCompAmount('$2,100 Total Monthly Price')).toEqual({
+      amount: 2100, monthly: true, approximate: false
+    });
+  });
+
   it('flags a Redfin apartment-complex "from" rental price', () => {
     expect(P.parseCompAmount('$1,200+/mo')).toEqual({ amount: 1200, monthly: true, approximate: true });
   });
 
   it('flags a Zillow apartment-complex "from" rental price', () => {
     expect(P.parseCompAmount('$2,158+Fees may apply')).toEqual({ amount: 2158, monthly: false, approximate: true });
+  });
+
+  it.each([
+    '$5,000 - $7,000 Per Month',
+    '$5,000–$7,000 Total Monthly Price',
+    '$5K to $7K/mo'
+  ])('flags the rental range %s as approximate instead of treating its minimum as exact', (text) => {
+    expect(P.parseCompAmount(text)).toMatchObject({
+      amount: 5000, monthly: true, approximate: true
+    });
   });
 
   // Regression, found live on a genuine (non-"from") Zillow rental card: the "Fees may

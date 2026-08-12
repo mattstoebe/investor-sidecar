@@ -64,6 +64,7 @@ interface SiteAdapter {
   extractFromCard(el: Element): HouseData | null;
   extraInjectionTargets(): unknown[];
   compFacts?(el: Element): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
+  detailCompFacts?(): { amountText: string | null; priceLabel: string | null; soldDateText: string } | null;
   isRentalDetailPage?(): boolean;
   listingStatusFromCard?(el: Element): string | null;
   mapPinContainer?(): Element | null;
@@ -428,6 +429,14 @@ describe('RedfinAdapter - rental listing detail page (third template)', () => {
     expect(h.latitude).toBeCloseTo(47.5682814, 4);
   });
 
+  it('preserves a rendered starting-price marker for detail comp validation', () => {
+    document.querySelector('[data-rf-test-name="stat-price"] .statsValue')!.textContent = '$1,099+ /mo';
+    // The normal extractor intentionally stays numeric; comp facts retain the signal
+    // that says this is a building-level starting price, not one unit's rent.
+    expect(RedfinAdapter.extractFromDetailPage()!.price).toBe('1099');
+    expect(RedfinAdapter.detailCompFacts!()!.amountText).toBe('$1,099+ /mo');
+  });
+
   it('returns null rather than a partial record when the rental stat blocks are absent', () => {
     document.querySelectorAll('.stat-block').forEach((el) => el.remove());
     // Falls through to the for-sale branch, which also finds nothing here.
@@ -587,6 +596,39 @@ describe('ZillowAdapter - detail page', () => {
     expect(h.longitude).toBeCloseTo(-122.3421, 3);
   });
 
+  it('uses geo from an ld+json listing only when it identifies this zpid', () => {
+    document.getElementById('__NEXT_DATA__')!.remove();
+    document.querySelector('script[type="application/ld+json"]')!.textContent = JSON.stringify({
+      '@graph': [{
+        '@type': 'RealEstateListing',
+        url: 'https://www.zillow.com/homedetails/1615-N-196th-Pl/48703301_zpid/',
+        offers: { price: 774950 },
+        geo: { latitude: 47.7715, longitude: -122.3421 }
+      }]
+    });
+
+    const h = ZillowAdapter.extractFromDetailPage()!;
+    expect(h.latitude).toBeCloseTo(47.7715, 3);
+    expect(h.longitude).toBeCloseTo(-122.3421, 3);
+  });
+
+  it('extracts HOA from a labelled fact row when the facts module is absent', () => {
+    document.querySelector('[data-testid="facts-and-features-module"]')!.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+      <ul data-testid="fact-category"><li>Monthly HOA fee: $425/month</li></ul>
+    `);
+    expect(ZillowAdapter.extractFromDetailPage()!.hoa).toBe(425);
+  });
+
+  it('falls back to the monthly HOA payment input when facts omit the fee', () => {
+    document.querySelector('[data-testid="facts-and-features-module"]')!.remove();
+    document.body.insertAdjacentHTML('beforeend', `
+      <label for="hoa-input">HOA fees (dollars per month)</label>
+      <input id="hoa-input" value="310">
+    `);
+    expect(ZillowAdapter.extractFromDetailPage()!.hoa).toBe(310);
+  });
+
   it('never splices latitude and longitude from different objects', () => {
     document.getElementById('__NEXT_DATA__')!.textContent = JSON.stringify({
       zpid: 48703301,
@@ -684,6 +726,12 @@ describe('ZillowAdapter - rental listing detail page', () => {
   it('is a rental even though extractFromDetailPage\'s own price has no "/mo"', () => {
     expect(ZillowAdapter.extractFromDetailPage()!.price).toBe('3500');
     expect(ZillowAdapter.isRentalDetailPage!()).toBe(true);
+  });
+
+  it('preserves the rendered rental price for detail comp validation', () => {
+    document.querySelector('[data-testid="price"]')!.textContent = '$3,500+/mo';
+    expect(ZillowAdapter.extractFromDetailPage()!.price).toBe('3500');
+    expect(ZillowAdapter.detailCompFacts!()!.amountText).toBe('$3,500+/mo');
   });
 
   it('does not misidentify a for-sale detail page as a rental', () => {

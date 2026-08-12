@@ -20,6 +20,12 @@ describe('buildCompUrl', () => {
     );
   });
 
+  it('uses unit-level facts for a multifamily rent search', () => {
+    expect(buildCompUrl({ ...subject, beds: 2, baths: 1, source: 'redfin', kind: 'rent' })).toBe(
+      'https://www.redfin.com/zipcode/78745/rentals/filter/min-beds=2,max-beds=2,min-baths=1'
+    );
+  });
+
   it('builds the Redfin sold URL', () => {
     expect(buildCompUrl({ ...subject, source: 'redfin', kind: 'sold' })).toBe(
       'https://www.redfin.com/zipcode/78745/filter/include=sold-6mo,min-beds=3,max-beds=3,min-baths=2'
@@ -57,10 +63,16 @@ describe('buildCompUrl', () => {
     expect(buildCompUrl({ ...subject, source: 'mls', kind: 'sold' })).toBeNull();
   });
 
-  it('floors a fractional bath count rather than guessing a segment for it', () => {
+  it('preserves Redfin fractional baths now that its live URL accepts them', () => {
     const url = buildCompUrl({ ...subject, baths: '2.5', source: 'redfin', kind: 'sold' });
-    expect(url).toContain('min-baths=2');
-    expect(url).not.toContain('2.5');
+    expect(url).toContain('min-baths=2.5');
+  });
+
+  it('keeps flooring fractional baths for providers whose grammar is integer-only', () => {
+    expect(buildCompUrl({ ...subject, baths: '2.5', source: 'zillow', kind: 'rent' }))
+      .toContain('/2-_baths/');
+    expect(buildCompUrl({ ...subject, baths: '2.5', source: 'homes', kind: 'rent' }))
+      .toContain('?bath=2');
   });
 
   it('floors fractional beds the same way', () => {

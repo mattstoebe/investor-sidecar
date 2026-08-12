@@ -1,15 +1,15 @@
 import { analyzeHouse } from './analysis';
-import type { RentalAnalysis } from './analysis';
+import type { DownPaymentMode, RentalAnalysis } from './analysis';
 import { RENTAL_METRICS } from './metrics';
 import { analyzeFlip, FLIP_METRICS } from './flip';
 import type { FlipAnalysis } from './flip';
 import { analyzeBrrrr, BRRRR_METRICS } from './brrrr';
 import type { BrrrrAnalysis } from './brrrr';
 import type { ErasedMetricDef, MetricKey } from './metrics';
-import type { ParamKey } from './params';
-import type { House, GlobalParameters } from './App';
+import type { GlobalParameters, House, ModeId, ParamKey } from './types';
+import { grossUnitRent } from './unit-rents';
 
-export type ModeId = 'rental' | 'flip' | 'brrrr';
+export type { ModeId } from './types';
 
 export interface SectionDef {
   id: string;
@@ -31,7 +31,10 @@ export interface ModeInput {
   globals: GlobalParameters;
 }
 
-export type ModeOverrides = Partial<Record<ParamKey, number | null>>;
+export type ModeOverrides = Partial<Record<ParamKey, number | null>> & {
+  downPaymentMode?: DownPaymentMode | null;
+  downPaymentDollars?: number | null;
+};
 
 /**
  * The part of a result that every mode produces, whatever its strategy. Deliberately tiny:
@@ -246,10 +249,15 @@ export function storedOverrides(house: Pick<House, 'localParams'>): ModeOverride
   return {
     price: local?.price ?? null,
     percentDown: local?.percentDown ?? null,
+    downPaymentMode: local?.downPaymentMode
+      ?? (typeof local?.percentDown === 'number' ? 'percent' : null),
+    downPaymentDollars: local?.downPaymentDollars ?? null,
     interestRate: local?.interestRate ?? null,
     propertyTaxRate: local?.propertyTaxRate ?? null,
     additionalCashInvestment: local?.additionalCashInvestment ?? null,
-    monthlyRent: local?.sliderValue ?? null,
+    monthlyRent: local?.unitRent?.enabled
+      ? grossUnitRent(local.unitRent.groups)
+      : local?.sliderValue ?? null,
     vacancyRate: local?.vacancyRate ?? null,
     maintenanceRate: local?.maintenanceRate ?? null,
     capExRate: local?.capExRate ?? null,

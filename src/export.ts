@@ -1,6 +1,7 @@
 import { parseMoney } from './analysis';
 import { resolveMode } from './modes';
-import type { House, GlobalParameters, Comp } from './App';
+import type { Comp, GlobalParameters, House } from './types';
+import { grossUnitRent, rentUnitGroupLabel } from './unit-rents';
 
 export interface FormulaCell {
   formula: string;
@@ -8,7 +9,13 @@ export interface FormulaCell {
   numberFormat?: string;
 }
 
-export type WorkbookCell = string | number | null | FormulaCell;
+export interface HyperlinkCell {
+  text: string;
+  hyperlink: string;
+  tooltip?: string;
+}
+
+export type WorkbookCell = string | number | null | FormulaCell | HyperlinkCell;
 
 export interface ExportSheet {
   name: 'Houses' | 'House Comps';
@@ -27,6 +34,52 @@ const formula = (
   numberFormat?: string,
   resultType: 'number' | 'string' = 'number'
 ): FormulaCell => ({ formula: value, numberFormat, resultType });
+
+const safeHttpUrl = (value: string | null | undefined): string | null => {
+  if (!value) return null;
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    return null;
+  }
+};
+
+const hyperlink = (
+  text: string,
+  target: string | null | undefined,
+  tooltip: string,
+  fallback = text
+): string | HyperlinkCell => {
+  const safeTarget = safeHttpUrl(target);
+  return safeTarget ? { text, hyperlink: safeTarget, tooltip } : fallback;
+};
+
+export const isFormulaCell = (cell: WorkbookCell): cell is FormulaCell =>
+  typeof cell === 'object' && cell !== null && 'formula' in cell;
+
+export const isHyperlinkCell = (cell: WorkbookCell): cell is HyperlinkCell =>
+  typeof cell === 'object' && cell !== null && 'hyperlink' in cell;
+
+export const workbookCellToXlsx = (cell: WorkbookCell) => {
+  if (isFormulaCell(cell)) {
+    return {
+      f: cell.formula.replace(/^=/, ''),
+      t: cell.resultType === 'string' ? 's' : 'n',
+      v: cell.resultType === 'string' ? '' : 0,
+      z: cell.numberFormat
+    };
+  }
+  if (isHyperlinkCell(cell)) {
+    return {
+      t: 's',
+      v: cell.text,
+      l: { Target: cell.hyperlink, Tooltip: cell.tooltip },
+      s: { font: { color: { rgb: '0563C1' }, underline: true } }
+    };
+  }
+  return cell;
+};
 
 const numberFromText = (value: string | number | null | undefined): number | null => {
   if (typeof value === 'number') return Number.isFinite(value) ? value : null;
@@ -53,7 +106,7 @@ const H = [
   'Lot Size Sq Ft', 'HOA Monthly', 'Tax Year', 'Reported Annual Tax',
   'Tax Assessed Value', 'Estimated Monthly Tax', 'Tax Source', 'Tax History',
   'MLS ID', 'Brokerage', 'Latitude', 'Longitude', 'Description', 'Other Listing Facts',
-  'Purchase Price', 'Monthly Rent', 'Down Payment %', 'Max Down', 'Interest Rate %',
+  'Purchase Price', 'Monthly Rent', 'Down Payment Mode', 'Down Payment Input', 'Interest Rate %',
   'Tax Rate Override %', 'Global Tax Rate %', 'Vacancy %', 'Maintenance %', 'CapEx %',
   'Management %', 'Insurance %', 'Closing Costs %', 'PMI %', 'Additional Cash',
   'ARV', 'Rehab Budget', 'Hold Months', 'Selling Costs %', 'MAO Rule %',
@@ -71,7 +124,7 @@ const H = [
 
 const C = [
   'Subject House Key', 'Subject Address', 'Subject Strategy', 'Comp Type',
-  'Comp Listing Status', 'Comp Source', 'Comp Property ID', 'Comp Address',
+  'Unit Layout', 'Unit Quantity', 'Comp Listing Status', 'Comp Source', 'Comp Property ID', 'Comp Address',
   'Comp Amount', 'Amount Label', 'Beds', 'Baths', 'Square Feet', 'Sold Date',
   'Captured At', 'Comp URL', 'Subject Price', 'Subject Rent', 'Comp $/Sq Ft',
   'Subject $/Sq Ft', 'Amount Delta', 'Amount Delta %', 'Sq Ft Delta',
@@ -101,8 +154,8 @@ function houseFormulaRow(row: number): FormulaCell[] {
   const key = r('House Key');
   const price = r('Purchase Price');
   const rent = r('Monthly Rent');
-  const downRate = r('Down Payment %');
-  const maxDown = r('Max Down');
+  const downMode = r('Down Payment Mode');
+  const downInput = r('Down Payment Input');
   const interest = r('Interest Rate %');
   const taxOverride = r('Tax Rate Override %');
   const globalTax = r('Global Tax Rate %');
@@ -151,7 +204,7 @@ function houseFormulaRow(row: number): FormulaCell[] {
 
   return [
     formula(`=IF(${taxOverride}<>"",${price}*${taxOverride}/100,IF(${pageTax}<>"",${pageTax},${price}*${globalTax}/100))`, '$#,##0'),
-    formula(`=MIN(${price}*${downRate}/100,IF(${maxDown}="",${price},${maxDown}),${price})`, '$#,##0'),
+    formula(`=MIN(IF(${downMode}="Dollars",${downInput},${price}*${downInput}/100),${price})`, '$#,##0'),
     formula(`=MAX(${price}-${down},0)`, '$#,##0'),
     formula(`=IF(${loan}=0,0,IF(${interest}=0,${loan}/360,-PMT(${interest}/1200,360,${loan})))`, '$#,##0.00'),
     formula(`=IFERROR(IF(${down}/${price}<20%,${loan}*${pmiRate}/1200,0),0)`, '$#,##0.00'),
@@ -197,8 +250,20 @@ function houseRow(house: House, globals: GlobalParameters, row: number): Workboo
   const history = (tax?.history ?? []).map((entry) =>
     `${entry.year}: tax ${entry.annualAmount ?? '—'}, assessment ${entry.assessedValue ?? '—'}`
   ).join(' | ');
+  const monthlyRent = local?.unitRent?.enabled
+    ? grossUnitRent(local.unitRent.groups)
+    : local?.sliderValue ?? 0;
+  const downPaymentMode = local?.downPaymentMode
+    ?? (typeof local?.percentDown === 'number' ? 'percent' : globals.downPaymentMode);
+  const downPaymentInput = downPaymentMode === 'dollars'
+    ? local?.downPaymentDollars ?? globals.downPaymentDollars
+    : localOrGlobal(house, globals, 'percentDown', 'percentDown');
   const base: WorkbookCell[] = [
-    houseKey(house), house.address || '', house.source ?? 'redfin', house.url || '', strategy,
+    houseKey(house),
+    hyperlink(house.address || '', house.url, `Open this property on ${house.source ?? 'the listing site'}`),
+    house.source ?? 'redfin',
+    hyperlink('Open listing ↗', house.url, `Open this property on ${house.source ?? 'the listing site'}`, house.url || ''),
+    strategy,
     details?.enrichedAt ? new Date(details.enrichedAt).toISOString() : '',
     details?.listingStatus ?? '', details?.propertyType ?? '', details?.yearBuilt ?? null,
     numberFromText(house.beds), numberFromText(house.baths), numberFromText(house.sqft),
@@ -206,8 +271,8 @@ function houseRow(house: House, globals: GlobalParameters, row: number): Workboo
     tax?.annualAmount ?? null, tax?.assessedValue ?? null, tax?.estimatedMonthlyAmount ?? null,
     tax?.sourceLabel ?? '', history, details?.mlsId ?? '', details?.brokerage ?? '',
     house.latitude, house.longitude, details?.description ?? '', facts,
-    local?.price ?? parseMoney(house.price), local?.sliderValue ?? 0,
-    localOrGlobal(house, globals, 'percentDown', 'percentDown'), globals.maxDown,
+    local?.price ?? parseMoney(house.price), monthlyRent,
+    downPaymentMode === 'dollars' ? 'Dollars' : 'Percent', downPaymentInput,
     localOrGlobal(house, globals, 'interestRate', 'interestRate'), local?.propertyTaxRate ?? null,
     globals.propertyTaxRate ?? 0, localOrGlobal(house, globals, 'vacancyRate', 'vacancyRate'),
     localOrGlobal(house, globals, 'maintenanceRate', 'maintenanceRate'),
@@ -236,6 +301,9 @@ function compRow(house: House, comp: Comp, row: number): WorkbookCell[] {
   const sqftRef = cRef('Square Feet', row);
   const subjectPriceRef = cRef('Subject Price', row);
   const subjectRentRef = cRef('Subject Rent', row);
+  const unitGroup = comp.kind === 'rent' && comp.unitGroupId
+    ? house.localParams?.unitRent?.groups.find((group) => group.id === comp.unitGroupId) ?? null
+    : null;
   const subjectLookup = (
     header: typeof H[number],
     format?: string,
@@ -246,20 +314,25 @@ function compRow(house: House, comp: Comp, row: number): WorkbookCell[] {
     resultType
   );
   const subjectSqft = `IFERROR(INDEX(${hRange('Square Feet')},MATCH(${keyRef},${hRange('House Key')},0)),"")`;
-  const subjectBeds = `IFERROR(INDEX(${hRange('Beds')},MATCH(${keyRef},${hRange('House Key')},0)),"")`;
-  const subjectBaths = `IFERROR(INDEX(${hRange('Baths')},MATCH(${keyRef},${hRange('House Key')},0)),"")`;
+  const subjectBeds = unitGroup?.beds ?? `IFERROR(INDEX(${hRange('Beds')},MATCH(${keyRef},${hRange('House Key')},0)),"")`;
+  const subjectBaths = unitGroup?.baths ?? `IFERROR(INDEX(${hRange('Baths')},MATCH(${keyRef},${hRange('House Key')},0)),"")`;
 
   return [
     subjectKey,
     subjectLookup('Address', undefined, 'string'),
     subjectLookup('Strategy', undefined, 'string'),
     comp.kind === 'rent' ? 'Rent' : 'Sale',
+    unitGroup ? rentUnitGroupLabel(unitGroup) : '',
+    unitGroup?.quantity ?? null,
     comp.listingStatus ?? (comp.kind === 'sold' ? 'Sold' : 'Rental'),
-    comp.source, comp.propertyID, comp.address, comp.amount, comp.amountLabel,
+    comp.source, comp.propertyID,
+    hyperlink(comp.address || 'Open comparable', comp.url, `Open this comparable on ${comp.source}`),
+    comp.amount, comp.amountLabel,
     numberFromText(comp.beds), numberFromText(comp.baths), numberFromText(comp.sqft),
-    comp.soldDate ?? '', new Date(comp.capturedAt).toISOString(), comp.url,
+    comp.soldDate ?? '', new Date(comp.capturedAt).toISOString(),
+    hyperlink('Open listing ↗', comp.url, `Open this comparable on ${comp.source}`, comp.url),
     subjectLookup('Purchase Price', '$#,##0'),
-    subjectLookup('Monthly Rent', '$#,##0'),
+    unitGroup ? unitGroup.monthlyRent : subjectLookup('Monthly Rent', '$#,##0'),
     formula(`=IFERROR(${amountRef}/${sqftRef},"")`, '$0.00'),
     formula(`=IFERROR(${subjectPriceRef}/${subjectSqft},"")`, '$0.00'),
     formula(`=IF(${typeRef}="Rent",${amountRef}-${subjectRentRef},${amountRef}-${subjectPriceRef})`, '$#,##0'),

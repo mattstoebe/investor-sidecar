@@ -19,6 +19,7 @@ dist-ssr
 *.pem
 *.crx
 investor-sidecar-*.zip
+investor-sidecar-*/
 
 # Editor directories and files
 .vscode/*
@@ -30,3 +31,7 @@ investor-sidecar-*.zip
 *.njsproj
 *.sln
 *.sw?
+
+outputs/*
+docs/*
+store/*

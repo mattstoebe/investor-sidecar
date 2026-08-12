@@ -3,6 +3,23 @@
  * merge logic here lets us test the actual code that protects panel edits from
  * asynchronous API enrichment.
  */
+import {
+  compKey,
+  compListingLinks,
+  mergeCompLinks,
+  mergeDuplicateComps,
+  mergeDuplicateHouseComps,
+  samePhysicalComp
+} from './comp-dedupe.js';
+
+export {
+  compKey,
+  compListingLinks,
+  mergeDuplicateComps,
+  mergeDuplicateHouseComps,
+  samePhysicalComp
+};
+
 export function houseKey(house) {
   return `${house?.source || 'redfin'}:${house?.propertyID}`;
 }
@@ -144,15 +161,22 @@ export function mergePageDetailsIntoLatest(houses, key, incoming, now = Date.now
   return { updatedHouses, updatedHouse };
 }
 
-/** Identifies a comp within one house's list, for dedupe and removal. */
-export function compKey(comp) {
-  return `${comp?.source}:${comp?.propertyID}:${comp?.kind}`;
+/** Resolves a manually-defined layout at the moment a rent-comp session starts. */
+export function activeRentUnitGroup(house, unitGroupId) {
+  const config = house?.localParams?.unitRent;
+  if (!config?.enabled || !unitGroupId || !Array.isArray(config.groups)) return null;
+  const group = config.groups.find((candidate) => candidate?.id === unitGroupId);
+  if (!group) return null;
+  if (!Number.isInteger(group.quantity) || group.quantity <= 0) return null;
+  if (!Number.isInteger(group.beds) || group.beds < 0) return null;
+  if (!Number.isFinite(group.baths) || group.baths < 0) return null;
+  return group;
 }
 
 /**
  * Appends a comp to the newest copy of a house in storage, deduped on
- * (source, propertyID, kind) so re-clicking the same listing is a no-op rather than a
- * second entry.
+ * (source, propertyID, kind, optional unit group) so re-clicking the same listing in the
+ * same layout is a no-op, while one valid listing can support two different layouts.
  *
  * Deliberately does not call stampRevision. A comp reaches a mounted card through the
  * `updateSidePanel` broadcast re-render -- the panel replaces its whole `houses` array,
@@ -173,13 +197,24 @@ export function addCompToHouse(houses, key, comp) {
   const current = houses[index];
   const existing = current.comps || [];
   if (existing.some((c) => compKey(c) === compKey(comp))) {
-    return { updatedHouses: houses, updatedHouse: current, duplicate: true };
+    return { updatedHouses: houses, updatedHouse: current, duplicate: true, merged: false };
+  }
+
+  const physicalIndex = existing.findIndex((candidate) => samePhysicalComp(candidate, comp));
+  if (physicalIndex !== -1) {
+    const mergedComp = mergeCompLinks(existing[physicalIndex], comp);
+    const comps = [...existing];
+    comps[physicalIndex] = mergedComp;
+    const updatedHouse = { ...current, comps };
+    const updatedHouses = [...houses];
+    updatedHouses[index] = updatedHouse;
+    return { updatedHouses, updatedHouse, duplicate: true, merged: true };
   }
 
   const updatedHouse = { ...current, comps: [...existing, comp] };
   const updatedHouses = [...houses];
   updatedHouses[index] = updatedHouse;
-  return { updatedHouses, updatedHouse, duplicate: false };
+  return { updatedHouses, updatedHouse, duplicate: false, merged: false };
 }
 
 /**
@@ -195,9 +230,10 @@ export function removeCompFromHouse(houses, key, targetCompKey) {
 
   const current = houses[index];
   const existing = current.comps || [];
-  if (!existing.some((c) => compKey(c) === targetCompKey)) return null;
+  const targetKeys = new Set(Array.isArray(targetCompKey) ? targetCompKey : [targetCompKey]);
+  if (!existing.some((c) => targetKeys.has(compKey(c)))) return null;
 
-  const updatedHouse = { ...current, comps: existing.filter((c) => compKey(c) !== targetCompKey) };
+  const updatedHouse = { ...current, comps: existing.filter((c) => !targetKeys.has(compKey(c))) };
   const updatedHouses = [...houses];
   updatedHouses[index] = updatedHouse;
   return { updatedHouses, updatedHouse };

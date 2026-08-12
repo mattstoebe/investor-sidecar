@@ -1,6 +1,24 @@
 # Refactor: break up App.tsx around HouseCard
 
-Status: planned, not started. Written 27 July 2026.
+Status: core refactor complete 11 August 2026. Types, shared primitives, strategy sections,
+and `HouseCard` now have explicit module boundaries; runtime linting and CI are enabled.
+
+## Completion snapshot
+
+- The verified pre-refactor build is commit `af44618`.
+- `src/App.tsx` fell from 3,074 lines to 979 and now owns panel orchestration rather than
+  property-card implementation.
+- `HouseCard` moved to `src/card/HouseCard.tsx`; rent, purchase, expenses, generic parameters,
+  comp controls, metrics, and mode selection are separate components.
+- Shared types no longer flow backward through `App.tsx`; compatibility re-exports preserve
+  the existing test import surface.
+- The unstable `overrides` object is memoized and `DropdownArrow` is module-scoped.
+- `public/scripts/**/*.js` now receives ESLint's recommended rules with explicit content-script
+  globals. GitHub Actions runs lint, TypeScript, all tests, and the production build.
+- The dormant lazy `RentChart` was intentionally retained: removing it would change the behavior
+  of old or future records that carry `rentEstimate`, so it is not part of this structural pass.
+- Verification: TypeScript clean, 815 tests passing with no test edits, lint at zero errors,
+  and production build successful.
 
 ## Why
 

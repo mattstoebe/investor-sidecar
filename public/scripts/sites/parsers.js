@@ -114,12 +114,12 @@ var SidecarParsers = (function () {
 
     // "HOA fee: $250", "HOA dues $250", "HOA: $250". Requires the $ sigil and allows
     // at most a few spaces, so a bare heading can't reach a distant number.
-    const afterWithSigil = s.match(/HOA(?:\s*(?:fee|due|dues|assessment)s?)?\s*[:\-]?\s{0,3}\$\s?([\d,]+)/i);
+    const afterWithSigil = s.match(/HOA(?:\s*(?:fee|due|dues|assessment)s?)?\s*[:-]?\s{0,3}\$\s?([\d,]+)/i);
     if (afterWithSigil) return toNumber(afterWithSigil[1]);
 
     // Unsigiled but explicitly labelled and punctuated: "HOA fee: 250". The fee word
     // plus the colon is what makes this safe -- a heading alone won't match.
-    const labelled = s.match(/HOA\s*(?:fee|due|dues|assessment)s?\s*[:\-]\s{0,3}([\d,]+)/i);
+    const labelled = s.match(/HOA\s*(?:fee|due|dues|assessment)s?\s*[:-]\s{0,3}([\d,]+)/i);
     if (labelled) return toNumber(labelled[1]);
 
     return null;
@@ -132,8 +132,8 @@ var SidecarParsers = (function () {
    * honest number to report -- and otherwise `{ amount, monthly, approximate }`.
    *
    * `approximate` is true for an apartment complex's "from" price ("$1,200+/mo",
-   * "$2,158+Fees may apply"): a "+" immediately after the digits, before any unit
-   * suffix. Those are not one unit's rent and the caller rejects them for rent comps.
+   * "$2,158+Fees may apply") or a displayed range ("$5K - $7K Per Month"). Neither
+   * identifies one unit's exact rent, so the caller rejects them for rent comps.
    *
    * `monthly` deliberately has no trailing word-boundary check. Zillow's card price
    * glues the next line straight on with no separator -- "$1,843/moFees may apply",
@@ -152,6 +152,12 @@ var SidecarParsers = (function () {
     const s = String(text ?? '');
     if (/\$\s*--/.test(s)) return null;
 
+    // Evaluated against the text immediately following the first parsed amount. This
+    // avoids mistaking a negative sign elsewhere on the card for a price range while
+    // covering Homes' hyphen/en-dash/"to" variants and both full and K/M amounts.
+    const isRangeSuffix = (suffix) =>
+      /^\s*(?:-|–|—|to)\s*\$?\s*\d[\d,.]*(?:\s*[MK]\b)?/i.test(suffix);
+
     const abbreviated = s.match(/\$?\s?([\d.,]+)\s*([MK])\b/i);
     if (abbreviated) {
       const base = Number(abbreviated[1].replace(/,/g, ''));
@@ -159,8 +165,8 @@ var SidecarParsers = (function () {
       const afterAbbreviated = s.slice(abbreviated.index + abbreviated[0].length);
       return {
         amount: abbreviated[2].toUpperCase() === 'M' ? base * 1_000_000 : base * 1_000,
-        monthly: /(?:\/\s*mo|per\s+month)/i.test(s),
-        approximate: afterAbbreviated.startsWith('+')
+        monthly: /(?:\/\s*mo|per\s+month|total\s+monthly\s+price)/i.test(s),
+        approximate: afterAbbreviated.startsWith('+') || isRangeSuffix(afterAbbreviated)
       };
     }
 
@@ -172,8 +178,8 @@ var SidecarParsers = (function () {
     const afterDigits = s.slice(match.index + match[0].length);
     return {
       amount,
-      monthly: /(?:\/\s*mo|per\s+month)/i.test(s),
-      approximate: afterDigits.startsWith('+')
+      monthly: /(?:\/\s*mo|per\s+month|total\s+monthly\s+price)/i.test(s),
+      approximate: afterDigits.startsWith('+') || isRangeSuffix(afterDigits)
     };
   }
 

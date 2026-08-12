@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { MODES, MODE_IDS, DEFAULT_MODE, resolveMode, hasMultipleModes, analyzeStoredHouse, missingRequirement } from '../src/modes';
+import { MODES, MODE_IDS, DEFAULT_MODE, resolveMode, hasMultipleModes, analyzeStoredHouse, missingRequirement, storedOverrides } from '../src/modes';
 import { analyzeHouse } from '../src/analysis';
 import { METRICS } from '../src/metrics';
 import { PARAMS } from '../src/params';
@@ -167,6 +167,27 @@ describe('analyzeStoredHouse', () => {
   it('returns a reason rather than throwing for an unusable house', () => {
     const result = analyzeStoredHouse({ price: 'N/A', hoa: 0, sqft: null, localParams: undefined }, globals);
     expect(result.ok).toBe(false);
+  });
+});
+
+describe('stored unit rents', () => {
+  const groups = [
+    { id: 'two-one', quantity: 2, beds: 2, baths: 1, monthlyRent: 1450 },
+    { id: 'one-one', quantity: 1, beds: 1, baths: 1, monthlyRent: 1100 }
+  ];
+
+  it('feeds gross grouped rent into every calculator consumer', () => {
+    expect(storedOverrides({ localParams: {
+      sliderValue: 999,
+      unitRent: { enabled: true, groups }
+    } }).monthlyRent).toBe(4000);
+  });
+
+  it('falls back to single-property rent while saved groups are disabled', () => {
+    expect(storedOverrides({ localParams: {
+      sliderValue: 999,
+      unitRent: { enabled: false, groups }
+    } }).monthlyRent).toBe(999);
   });
 });
 

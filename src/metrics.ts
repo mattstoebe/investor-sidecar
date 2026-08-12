@@ -38,6 +38,10 @@ export interface MetricDef<A> {
   key: MetricKey;
   label: string;
   longLabel: string;
+  /** A compact calculation line shown separately from explanatory prose. */
+  formula: string;
+  /** Optional convention or boundary that materially changes how the metric is read. */
+  formulaNote?: string;
   testId: string;
   aggregate: 'sum' | 'average';
   value: (a: A) => number | null;
@@ -78,6 +82,7 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'sum',
     label: 'CF',
     longLabel: 'Monthly cash flow',
+    formula: 'Effective monthly income − (operating expenses + mortgage P&I + PMI)',
     testId: 'monthly-cash-flow',
     value: (a) => a.monthlyCashFlow,
     format: (a) => money(a.monthlyCashFlow),
@@ -88,6 +93,8 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'Cap',
     longLabel: 'Cap rate',
+    formula: '(Annual NOI ÷ purchase price) × 100',
+    formulaNote: 'Financing is not included.',
     testId: 'cap-rate',
     value: (a) => a.capRate,
     format: (a) => percent(a.capRate),
@@ -98,6 +105,7 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'CoC',
     longLabel: 'Cash-on-cash return',
+    formula: '(Annual cash flow ÷ total cash invested) × 100',
     testId: 'cash-on-cash',
     value: (a) => a.cashOnCashReturn,
     format: (a) => percent(a.cashOnCashReturn),
@@ -108,6 +116,8 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'DSCR',
     longLabel: 'Debt service coverage',
+    formula: 'Annual NOI ÷ annual mortgage P&I',
+    formulaNote: 'Debt service uses principal and interest; PMI is not included.',
     testId: 'dscr',
     value: (a) => a.dscr,
     format: (a) => (a.dscr === null ? EM_DASH : `${a.dscr.toFixed(2)}x`),
@@ -118,6 +128,7 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'GRM',
     longLabel: 'Gross rent multiplier',
+    formula: 'Purchase price ÷ (monthly gross rent × 12)',
     testId: 'grm',
     value: (a) => a.grossRentMultiplier,
     format: (a) => (a.grossRentMultiplier === null ? EM_DASH : a.grossRentMultiplier.toFixed(1)),
@@ -128,6 +139,7 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'OpEx',
     longLabel: 'Operating expense ratio',
+    formula: '(Monthly operating expenses ÷ effective monthly income) × 100',
     testId: 'opex-ratio',
     value: (a) => a.operatingExpenseRatio,
     format: (a) => percent(a.operatingExpenseRatio),
@@ -138,6 +150,8 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'BE Rent',
     longLabel: 'Break-even rent',
+    formula: 'Solve for monthly rent where cash flow = $0',
+    formulaNote: 'Includes vacancy, operating costs, mortgage P&I, and PMI.',
     testId: 'break-even-rent',
     value: (a) => a.breakEvenRent,
     format: (a) => money(a.breakEvenRent),
@@ -152,6 +166,8 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'BE Occ',
     longLabel: 'Break-even occupancy',
+    formula: 'Solve for occupancy where cash flow = $0',
+    formulaNote: 'Uses the current rent, expenses, and financing.',
     testId: 'break-even-occupancy',
     value: (a) => a.breakEvenOccupancy,
     format: (a) => percent(a.breakEvenOccupancy),
@@ -162,6 +178,7 @@ export const RENTAL_METRICS: MetricDef<RentalAnalysis>[] = [
     aggregate: 'average',
     label: 'Total',
     longLabel: 'Total return (with equity)',
+    formula: '((Annual cash flow + first-year principal paydown) ÷ total cash invested) × 100',
     testId: 'total-return',
     value: (a) => a.totalReturnWithEquity,
     format: (a) => percent(a.totalReturnWithEquity),

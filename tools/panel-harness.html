@@ -33,6 +33,7 @@
       // (the panel only handles updateSidePanel), so broadcasting to both is safe.
       const store = {};
       const listeners = [];
+      const noOpEvent = { addListener: () => {}, removeListener: () => {} };
 
       function get(keys, cb) {
         const wanted = keys == null ? Object.keys(store) : (Array.isArray(keys) ? keys : [keys]);
@@ -62,7 +63,17 @@
       }
 
       window.chrome = {
-        storage: { local: { get, set } },
+        storage: {
+          local: {
+            get,
+            set,
+            remove: (key, cb) => {
+              for (const item of (Array.isArray(key) ? key : [key])) delete store[item];
+              if (cb) cb();
+              else return Promise.resolve();
+            }
+          }
+        },
         runtime: {
           sendMessage,
           lastError: undefined,
@@ -76,7 +87,15 @@
           onInstalled: { addListener: () => {} }
         },
         // Only reached on the delete path, to tell a content script the house is gone.
-        tabs: { query: (_q, cb) => cb([]), sendMessage: () => {} },
+        tabs: {
+          query: (_q, cb) => cb([]),
+          sendMessage: () => {},
+          create: async () => ({ id: 100 }),
+          update: async () => ({ id: 100 }),
+          onUpdated: noOpEvent,
+          onCreated: noOpEvent,
+          onRemoved: noOpEvent
+        },
         sidePanel: { setPanelBehavior: () => {} }
       };
 
@@ -88,7 +107,28 @@
           price: '$525,000', beds: '4', baths: '2.5', sqft: '2,100',
           propertyID: '2087341', url: 'https://www.zillow.com/homedetails/2087341_zpid/',
           latitude: 41.9075, longitude: -87.6889, hoa: 0, rev: 1, lastWriter: 'capture',
-          localParams: { mode: 'rental', sliderValue: 3400, monthlyRent: 3400 }
+          localParams: {
+            mode: 'rental', sliderValue: 3550, monthlyRent: 3550,
+            unitRent: {
+              enabled: true,
+              groups: [
+                { id: 'first-floor', label: 'First floor', quantity: 1, beds: 2, baths: 1, monthlyRent: 1700 },
+                { id: 'second-floor', label: 'Second floor', quantity: 1, beds: 2, baths: 1.5, monthlyRent: 1850 }
+              ]
+            }
+          },
+          comps: [
+            {
+              source: 'redfin', propertyID: '901', kind: 'rent', unitGroupId: 'first-floor',
+              address: '1430 N Maplewood Ave, Chicago, IL 60622', amount: 1750, amountLabel: 'rent',
+              beds: '2', baths: '1', sqft: '950', url: 'https://www.redfin.com/home/901', capturedAt: 1786300000000
+            },
+            {
+              source: 'zillow', propertyID: '902', kind: 'rent', unitGroupId: 'second-floor',
+              address: '1432 N Maplewood Ave, Chicago, IL 60622', amount: 1900, amountLabel: 'rent',
+              beds: '2', baths: '1.5', sqft: '1050', url: 'https://www.zillow.com/homedetails/902_zpid/', capturedAt: 1786300000000
+            }
+          ]
         },
         {
           source: 'redfin', address: '812 W 18th St, Austin, TX 78701',
@@ -107,6 +147,7 @@
       ];
       store.storedHouses = HOUSES;
       store.undoLog = [];
+      store.privacyConsentVersion = 1;
     </script>
   </head>
   <body>

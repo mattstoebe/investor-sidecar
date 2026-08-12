@@ -20,20 +20,16 @@ import {
 export interface ResolvedParams {
   price: number;
   monthlyRent: number;
-  /** What the user asked for. Not necessarily what they end up putting down -- see maxDown. */
+  /** The actual down payment as a percentage of the resolved purchase price. */
   downPaymentPercent: number;
+  downPaymentMode: DownPaymentMode;
   interestRate: number;
   propertyTaxRate: number;
   /** Page-reported annual tax, used only when no per-house tax-rate override exists. */
   annualPropertyTax: number | null;
   monthlyHOA: number;
-  maxDown: number | null;
   downPayment: number;
-  /**
-   * downPayment as a % of price, i.e. the percentage actually being put down once maxDown
-   * has clamped it. Anything keyed on how leveraged the buyer really is -- PMI -- must use
-   * this rather than downPaymentPercent, which is only the request.
-   */
+  /** Retained as an explicit leverage field for PMI and export consumers. */
   effectiveDownPaymentPercent: number;
   additionalCashInvestment: number;
   vacancyRate: number;
@@ -56,6 +52,8 @@ export interface ResolvedParams {
     insuranceRate: boolean;
   };
 }
+
+export type DownPaymentMode = 'percent' | 'dollars';
 
 /**
  * Renting a property out, line by line: what comes in, what it costs to run, and the NOI
@@ -138,6 +136,8 @@ export type RentalResult =
 export interface AnalysisOverrides {
   price?: number | null;
   percentDown?: number | null;
+  downPaymentMode?: DownPaymentMode | null;
+  downPaymentDollars?: number | null;
   interestRate?: number | null;
   propertyTaxRate?: number | null;
   additionalCashInvestment?: number | null;
@@ -151,9 +151,10 @@ export interface AnalysisOverrides {
 
 export interface AnalysisGlobals {
   percentDown: number;
+  downPaymentMode?: DownPaymentMode;
+  downPaymentDollars?: number;
   interestRate: number;
   propertyTaxRate?: number | null;
-  maxDown: number | null;
   /** % of gross rent assumed vacant. Industry rule of thumb: 5-8%. */
   vacancyRate?: number | null;
   /** % of gross rent reserved for repairs/maintenance. Rule of thumb: 5-10%. */
@@ -232,9 +233,17 @@ export function resolveParams(
     return { ok: false, reason: 'Purchase price must be greater than $0.' };
   }
 
-  const downPaymentPercent = overrides.percentDown ?? globals.percentDown;
+  const overrideDownPaymentMode = overrides.downPaymentMode
+    ?? (overrides.downPaymentDollars !== null && overrides.downPaymentDollars !== undefined
+      ? 'dollars'
+      : overrides.percentDown !== null && overrides.percentDown !== undefined ? 'percent' : null);
+  const downPaymentMode: DownPaymentMode = overrideDownPaymentMode === 'dollars'
+    || (overrideDownPaymentMode == null && globals.downPaymentMode === 'dollars')
+    ? 'dollars'
+    : 'percent';
+  const requestedPercent = overrides.percentDown ?? globals.percentDown;
+  const requestedDollars = overrides.downPaymentDollars ?? globals.downPaymentDollars ?? 0;
   const interestRate = overrides.interestRate ?? globals.interestRate;
-  const maxDown = globals.maxDown;
 
   const propertyTaxRate = resolveRate(overrides.propertyTaxRate, globals.propertyTaxRate);
   const hasPageAnnualTax = pageAnnualPropertyTax !== null && pageAnnualPropertyTax !== undefined;
@@ -257,20 +266,24 @@ export function resolveParams(
     }
   }
 
-  if (!Number.isFinite(downPaymentPercent) || downPaymentPercent < 0) {
+  if (downPaymentMode === 'percent' && (!Number.isFinite(requestedPercent) || requestedPercent < 0)) {
     return { ok: false, reason: 'Percent down must be zero or greater.' };
+  }
+  if (downPaymentMode === 'dollars' && (!Number.isFinite(requestedDollars) || requestedDollars < 0)) {
+    return { ok: false, reason: 'Down payment must be zero or greater.' };
   }
   if (!Number.isFinite(interestRate) || interestRate < 0) {
     return { ok: false, reason: 'Interest rate must be zero or greater.' };
   }
 
-  // Clamped so a 100% down payment or a generous max-cash figure can never exceed the price,
-  // which MortgageCalculator rejects outright.
-  const targetDown = price * downPaymentPercent / 100;
-  const downPayment = Math.min(targetDown, maxDown ?? price, price);
-  // The clamp above is where requested and actual leverage diverge, so derive the real
-  // percentage here rather than letting callers re-infer it. price > 0 is guaranteed above.
+  // Either input is allowed to reach all-cash, but never beyond the purchase price (which
+  // MortgageCalculator rejects). Dollar mode is a true alternative input, not a hidden cap.
+  const targetDown = downPaymentMode === 'dollars'
+    ? requestedDollars
+    : price * requestedPercent / 100;
+  const downPayment = Math.min(targetDown, price);
   const effectiveDownPaymentPercent = (downPayment / price) * 100;
+  const downPaymentPercent = effectiveDownPaymentPercent;
 
   const monthlyHOA = Number.isFinite(Number(hoaMonthly)) ? Number(hoaMonthly) : 0;
   const closingCostRate = globals.closingCostRate ?? 0;
@@ -282,11 +295,11 @@ export function resolveParams(
       price,
       monthlyRent: overrides.monthlyRent ?? 0,
       downPaymentPercent,
+      downPaymentMode,
       interestRate,
       propertyTaxRate: propertyTaxRate.value,
       annualPropertyTax,
       monthlyHOA: monthlyHOA < 0 ? 0 : monthlyHOA,
-      maxDown,
       downPayment,
       effectiveDownPaymentPercent,
       additionalCashInvestment: overrides.additionalCashInvestment ?? 0,
@@ -299,7 +312,9 @@ export function resolveParams(
       pmiRate,
       isOverridden: {
         price: overrides.price !== null && overrides.price !== undefined,
-        percentDown: overrides.percentDown !== null && overrides.percentDown !== undefined,
+        percentDown: downPaymentMode === 'dollars'
+          ? overrides.downPaymentDollars !== null && overrides.downPaymentDollars !== undefined
+          : overrides.percentDown !== null && overrides.percentDown !== undefined,
         interestRate: overrides.interestRate !== null && overrides.interestRate !== undefined,
         propertyTaxRate: propertyTaxRate.overridden,
         vacancyRate: vacancyRate.overridden,
@@ -361,8 +376,7 @@ export function analyzeHouse(
       loanAmount > 0 ? mortgage.getPrincipalAndInterestForMonth(1) : { principal: 0, interest: 0 };
 
     // PMI is conventionally required under 20% down and drops off once equity crosses that line.
-    // Keyed on the effective percentage, not the requested one: a 25% request that maxDown
-    // clamps to 10% of price is a 10%-down loan, and the lender charges PMI accordingly.
+    // Keyed on the effective percentage so percent and dollar input modes share one threshold.
     const pmi = params.effectiveDownPaymentPercent < 20
       ? new AnnualRateExpense(loanAmount, params.pmiRate).getMonthlyExpense()
       : 0;

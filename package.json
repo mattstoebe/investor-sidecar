@@ -13,14 +13,14 @@
     "harness": "npm run build && cp tools/panel-harness.html dist/ && echo 'Serving panel harness at http://127.0.0.1:8899/panel-harness.html (ctrl-c to stop)' && cd dist && python3 -m http.server 8899"
   },
   "dependencies": {
-    "@types/xlsx": "^0.0.35",
+    "exceljs": "^4.4.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "react-icons": "^5.4.0",
     "recharts": "^2.15.1",
     "rippleui": "^1.12.1",
     "style": "^0.0.3",
-    "xlsx": "^0.18.5"
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

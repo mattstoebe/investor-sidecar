@@ -4,8 +4,8 @@
  * where the session's tab actually gets opened. See docs/comp-workflow.md §2.
  *
  * URL grammar verified live 2026-07-29 against zip 78745 (see comp-workflow.md's recon
- * table). Both sites use a min-filter for baths -- exact-bath matching would starve
- * results, and "same beds, >= baths" is how appraisers clip comps anyway.
+ * table). The sites use a minimum-bath filter; the user remains free to add any readable
+ * result after the focused search opens.
  */
 
 /** The zip in a full address. Takes the last match: a street number can itself be
@@ -23,6 +23,13 @@ function floorPositiveInt(value) {
   const n = Number(value);
   if (!Number.isFinite(n) || n <= 0) return null;
   return String(Math.floor(n));
+}
+
+/** Redfin accepts fractional minimum baths (verified live with 1.5 on 2026-08-10). */
+function positiveNumber(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return String(n);
 }
 
 function buildRedfinUrl(zip, beds, baths, kind) {
@@ -83,6 +90,6 @@ export function buildCompUrl({ source, address, beds, baths, kind }) {
   const zip = extractZip(address);
   if (!zip) return null;
   if (source === 'zillow') return buildZillowUrl(zip, b, ba, kind);
-  if (source === 'redfin') return buildRedfinUrl(zip, b, ba, kind);
+  if (source === 'redfin') return buildRedfinUrl(zip, b, positiveNumber(baths), kind);
   return null;
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error -- plain JS module shipped as-is to the service worker, no types.
-import { houseKey, mergeEnrichmentIntoLatest, mergePageDetailsIntoLatest, applyLocalParams, stampRevision, addCompToHouse, removeCompFromHouse, compKey, applyUndoEntry } from '../public/scripts/house-storage.js';
+import { houseKey, mergeEnrichmentIntoLatest, mergePageDetailsIntoLatest, applyLocalParams, stampRevision, addCompToHouse, removeCompFromHouse, compKey, applyUndoEntry, activeRentUnitGroup, mergeDuplicateHouseComps } from '../public/scripts/house-storage.js';
 
 /**
  * These cover the write path that protects panel edits from asynchronous API
@@ -159,6 +159,18 @@ describe('mergePageDetailsIntoLatest', () => {
     expect(result.updatedHouse.details.tax.annualAmount).toBe(5200);
     expect(result.updatedHouse.details.tax.history).toHaveLength(10);
     expect(result.updatedHouse.details.enrichedAt).toBe(1234);
+  });
+
+  it('backfills missing coordinates from a tracked house detail page', () => {
+    const current = house({
+      source: 'zillow', propertyID: '3882071', latitude: null, longitude: null
+    });
+    const result = mergePageDetailsIntoLatest([current], 'zillow:3882071', {
+      source: 'zillow', latitude: 41.8244, longitude: -87.6301, details: {}
+    }, 1234)!;
+
+    expect(result.updatedHouse.latitude).toBe(41.8244);
+    expect(result.updatedHouse.longitude).toBe(-87.6301);
   });
 
   it('never overwrites user assumptions, comps, or revision state', () => {
@@ -361,9 +373,44 @@ describe('addCompToHouse', () => {
     expect(result.updatedHouse.comps).toHaveLength(1);
   });
 
+  it('merges the same sale address from another website and retains both links', () => {
+    const houses = [house({ comps: [comp({ kind: 'sold', amount: 495000 })] })];
+    const result = addCompToHouse(houses, 'redfin:30926649', comp({
+      source: 'zillow', propertyID: '999', kind: 'sold', amount: 500000,
+      address: '456 comp ave.', url: 'https://www.zillow.com/homedetails/999_zpid/'
+    }));
+
+    expect(result).toMatchObject({ duplicate: true, merged: true });
+    expect(result.updatedHouse.comps).toHaveLength(1);
+    expect(result.updatedHouse.comps[0].amount).toBe(495000);
+    expect(result.updatedHouse.comps[0].listingLinks).toEqual(expect.arrayContaining([
+      expect.objectContaining({ source: 'redfin' }),
+      expect.objectContaining({ source: 'zillow' })
+    ]));
+  });
+
+  it('does not merge cross-site rents at one address when their amounts differ', () => {
+    const houses = [house({ comps: [comp({ amount: 2100 })] })];
+    const result = addCompToHouse(houses, 'redfin:30926649', comp({
+      source: 'zillow', propertyID: '999', amount: 2400,
+      url: 'https://www.zillow.com/homedetails/999_zpid/'
+    }));
+
+    expect(result).toMatchObject({ duplicate: false, merged: false });
+    expect(result.updatedHouse.comps).toHaveLength(2);
+  });
+
   it('distinguishes comps by kind, so a rent and sold comp for the same listing can coexist', () => {
     const houses = [house({ comps: [comp({ kind: 'rent' })] })];
     const result = addCompToHouse(houses, 'redfin:30926649', comp({ kind: 'sold' }));
+
+    expect(result.duplicate).toBe(false);
+    expect(result.updatedHouse.comps).toHaveLength(2);
+  });
+
+  it('allows the same rental listing to support two different unit layouts', () => {
+    const houses = [house({ comps: [comp({ unitGroupId: 'two-one' })] })];
+    const result = addCompToHouse(houses, 'redfin:30926649', comp({ unitGroupId: 'one-one' }));
 
     expect(result.duplicate).toBe(false);
     expect(result.updatedHouse.comps).toHaveLength(2);
@@ -403,6 +450,15 @@ describe('removeCompFromHouse', () => {
     expect(result.updatedHouse.lastWriter).toBe('card-2');
   });
 
+  it('removes every legacy source record represented by one merged row', () => {
+    const redfin = comp({ kind: 'sold' });
+    const zillow = comp({ source: 'zillow', propertyID: '999', kind: 'sold', url: 'https://www.zillow.com/999' });
+    const houses = [house({ comps: [redfin, zillow] })];
+    const result = removeCompFromHouse(houses, 'redfin:30926649', [compKey(redfin), compKey(zillow)]);
+
+    expect(result.updatedHouse.comps).toHaveLength(0);
+  });
+
   it('returns null when the comp is already gone', () => {
     const houses = [house({ comps: [] })];
     expect(removeCompFromHouse(houses, 'redfin:30926649', compKey(comp()))).toBeNull();
@@ -410,6 +466,20 @@ describe('removeCompFromHouse', () => {
 
   it('returns null when the house is gone', () => {
     expect(removeCompFromHouse([], 'redfin:30926649', compKey(comp()))).toBeNull();
+  });
+});
+
+describe('mergeDuplicateHouseComps', () => {
+  it('migrates existing cross-site sale duplicates without revising the house', () => {
+    const houses = [house({ rev: 8, comps: [
+      comp({ kind: 'sold' }),
+      comp({ source: 'zillow', propertyID: '999', kind: 'sold', address: '456 COMP AVE!', url: 'https://www.zillow.com/999' })
+    ] })];
+    const result = mergeDuplicateHouseComps(houses);
+
+    expect(result[0].comps).toHaveLength(1);
+    expect(result[0].comps[0].listingLinks).toHaveLength(2);
+    expect(result[0].rev).toBe(8);
   });
 });
 
@@ -452,5 +522,30 @@ describe('compKey', () => {
     expect(compKey({ source: 'redfin', propertyID: '555', kind: 'rent' })).toBe('redfin:555:rent');
     expect(compKey({ source: 'redfin', propertyID: '555', kind: 'sold' }))
       .not.toBe(compKey({ source: 'redfin', propertyID: '555', kind: 'rent' }));
+  });
+
+  it('scopes rent comps to a unit group while preserving legacy keys', () => {
+    expect(compKey({ source: 'redfin', propertyID: '555', kind: 'rent', unitGroupId: 'two-one' }))
+      .toBe('redfin:555:rent:two-one');
+    expect(compKey({ source: 'redfin', propertyID: '555', kind: 'rent', unitGroupId: 'one-one' }))
+      .not.toBe(compKey({ source: 'redfin', propertyID: '555', kind: 'rent', unitGroupId: 'two-one' }));
+    expect(compKey({ source: 'redfin', propertyID: '555', kind: 'sold', unitGroupId: 'ignored' }))
+      .toBe('redfin:555:sold');
+  });
+});
+
+describe('activeRentUnitGroup', () => {
+  const group = { id: 'two-one', label: 'Second floor', quantity: 2, beds: 2, baths: 1, monthlyRent: 1500 };
+  const subject = house({ localParams: { unitRent: { enabled: true, groups: [group] } } });
+
+  it('resolves a valid group only while the manual unit workflow is active', () => {
+    expect(activeRentUnitGroup(subject, 'two-one')).toEqual(group);
+    expect(activeRentUnitGroup(subject, 'missing')).toBeNull();
+    expect(activeRentUnitGroup(house({ localParams: { unitRent: { enabled: false, groups: [group] } } }), 'two-one')).toBeNull();
+  });
+
+  it('rejects malformed layouts before opening a comp session', () => {
+    const invalid = house({ localParams: { unitRent: { enabled: true, groups: [{ ...group, quantity: 0 }] } } });
+    expect(activeRentUnitGroup(invalid, 'two-one')).toBeNull();
   });
 });

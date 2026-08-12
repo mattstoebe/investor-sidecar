@@ -147,7 +147,20 @@ var HomesAdapter = (function () {
     // `textContent` glues adjacent inline spans ("$2,300Per Month") when a card
     // omits source whitespace. The shared text walker preserves that semantic boundary.
     const text = P.separatedText(clone);
-    return text || null;
+    if (!text) return null;
+
+    // Some rental placards put "Total Monthly Price" in a sibling paragraph instead
+    // of inside .current-price. Only join the two exact monthly labels Homes renders;
+    // a broad card-text scan could incorrectly turn a sale price into a rent comp.
+    const inlineMonthly = container.querySelector('.rent-indicator')?.textContent;
+    const siblingMonthly = container.nextElementSibling?.matches('.rent-indicator')
+      ? container.nextElementSibling.textContent
+      : null;
+    const monthlyLabel = [inlineMonthly, siblingMonthly]
+      .map((label) => label?.replace(/\s+/g, ' ').trim())
+      .find((label) => /^(?:per\s+month|total\s+monthly\s+price)$/i.test(label ?? ''));
+    if (!monthlyLabel || new RegExp(monthlyLabel.replace(/\s+/g, '\\s+'), 'i').test(text)) return text;
+    return `${text} ${monthlyLabel}`;
   }
 
   const cardPk = (card) => card?.getAttribute('data-pk') || null;
@@ -184,10 +197,21 @@ var HomesAdapter = (function () {
       popup.querySelector('.property-address')?.textContent?.trim(),
       popup.querySelector('.property-city-state-zip')?.textContent?.trim()
     ].filter(Boolean).join(', ') || null;
+    const priceContainer = popup.querySelector('.property-price');
+    const barePrice = P.separatedText(priceContainer) || null;
+    // Homes' popup template sometimes separates "$2,300" and "Total Monthly Price"
+    // into unrelated siblings. The search-card helper already reunites that label; the
+    // popup needs the same semantic value even though it uses different class names.
+    const popupEvidence = P.separatedText(popup);
+    const monthlyLabel = popupEvidence.match(/\b(?:per\s+month|total\s+monthly\s+price)\b/i)?.[0] ?? null;
+    const price = barePrice && monthlyLabel
+      && !/(?:per\s+month|total\s+monthly\s+price)/i.test(barePrice)
+      ? `${barePrice} ${monthlyLabel}`
+      : barePrice;
     return {
       source: 'homes',
       address,
-      price: P.separatedText(popup.querySelector('.property-price')) || null,
+      price,
       beds: facts.beds,
       baths: facts.baths,
       sqft: facts.sqft,
@@ -201,7 +225,7 @@ var HomesAdapter = (function () {
 
   function mapPopupStatus(popup) {
     const evidence = P.separatedText(popup);
-    if (/\b(?:per\s+month|for rent)\b/i.test(evidence)) return 'rental';
+    if (/\b(?:per\s+month|total\s+monthly\s+price|for rent)\b/i.test(evidence)) return 'rental';
     if (/\bsold\b/i.test(evidence)) return 'sold';
     return 'active';
   }
@@ -221,6 +245,20 @@ var HomesAdapter = (function () {
     const parsed = P.parseCompAmount(facts?.amountText);
     if (!parsed || (kind === 'rent' && parsed.approximate)) return false;
     return kind === 'rent' ? parsed.monthly : !parsed.monthly;
+  }
+
+  /** Homes uses both labels for the same detail-page rental amount. Keep the fallback
+   * scoped to the subject's price block so a phrase in nearby marketing copy cannot
+   * turn a for-sale listing into a rental. */
+  function detailMonthlyPriceLabel() {
+    const priceBlock = document.querySelector('.property-info-price-and-icons');
+    if (!priceBlock) return null;
+    const labelled = Array.from(priceBlock.querySelectorAll('.price-label, .rent-indicator'))
+      .map((element) => element.textContent?.replace(/\s+/g, ' ').trim())
+      .find((label) => /^(?:per\s+month|total\s+monthly\s+price)$/i.test(label ?? ''));
+    if (labelled) return labelled;
+    return P.separatedText(priceBlock)
+      .match(/\b(?:per\s+month|total\s+monthly\s+price)\b/i)?.[0] ?? null;
   }
 
   function homesFactPairs() {
@@ -332,7 +370,7 @@ var HomesAdapter = (function () {
       if (card?.querySelector('.status-pill.tag-type-sold')) return 'sold';
       if (card?.classList.contains('for-rent-mls-placard')
         || card?.classList.contains('for-rent-apts-mf-placard')
-        || /^per\s+month$/i.test(card?.querySelector('.rent-indicator')?.textContent?.replace(/\s+/g, ' ').trim() ?? '')) {
+        || /^(?:per\s+month|total\s+monthly\s+price)$/i.test(card?.querySelector('.rent-indicator')?.textContent?.replace(/\s+/g, ' ').trim() ?? '')) {
         return 'rental';
       }
       // Never infer sold status from a whole-card text scan here. An ordinary active
@@ -345,13 +383,12 @@ var HomesAdapter = (function () {
     /**
      * Homes.com puts a rental and a for-sale listing on the same /property/... URL, and
      * its ld+json price is a bare number in both cases. The rendered unit beside #price
-     * is the authoritative distinction: a live rental detail page has
-     * `.property-info-rent-container .price-label` reading "Per Month". Scope this to
-     * the price block so a lease term lower in the description cannot suppress a sale.
+     * is the authoritative distinction: a live rental detail page labels the rendered
+     * amount "Per Month" or "Total Monthly Price". Scope this to the price block so a
+     * lease term lower in the description cannot suppress a sale.
      */
     isRentalDetailPage() {
-      const rentUnit = document.querySelector('.property-info-rent-container .price-label');
-      return /^per\s+month$/i.test(rentUnit?.textContent?.replace(/\s+/g, ' ').trim() ?? '');
+      return Boolean(detailMonthlyPriceLabel());
     },
 
     /**
@@ -436,6 +473,19 @@ var HomesAdapter = (function () {
         longitude: Number.isFinite(longitude) ? longitude : null,
         hoa,
         details: homesListingDetails()
+      };
+    },
+
+    /** Homes separates the amount from its monthly label. Rejoin them without
+     * normalizing the amount so a rendered "+" remains available to validation. */
+    detailCompFacts() {
+      const amountText = document.getElementById('price')?.textContent?.trim() ?? null;
+      const rentUnit = detailMonthlyPriceLabel();
+      if (!rentUnit) return null;
+      return {
+        amountText: [amountText, rentUnit].filter(Boolean).join(' '),
+        priceLabel: null,
+        soldDateText: ''
       };
     },
 
@@ -559,6 +609,14 @@ var HomesAdapter = (function () {
         ?? document.querySelector('.search-map-container');
     },
 
+    /** Google info windows live in a stacking context below Sidecar's outer-map pins.
+     * The shared driver knows how to occlude intersecting pins; this adapter owns the
+     * Homes/Google selector and exposes only geometry across that boundary. */
+    nativeMapPopupRects() {
+      return [...document.querySelectorAll('.gm-style-iw')]
+        .map((popup) => popup.getBoundingClientRect());
+    },
+
     mapPinAnchorOffset() {
       return { dx: 14.5, dy: 40 };
     },
@@ -599,6 +657,9 @@ var HomesAdapter = (function () {
       const clipEl = this.mapClipElement();
       return {
         container,
+        // The Advanced Marker collection is a zero-height, Google-managed slot that
+        // suppresses arbitrary children. Keep Sidecar pins on the real map pane and
+        // handle popup overlap in content.js instead.
         host: clipEl,
         fit,
         clip: clipEl ? clipEl.getBoundingClientRect() : null,

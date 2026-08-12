@@ -1,4 +1,6 @@
-import type { GlobalParameters } from './App';
+import type { GlobalParameters, ParamKey } from './types';
+
+export type { ParamKey } from './types';
 
 /**
  * The catalogue of assumption fields, and the single place their label, unit and bounds are
@@ -15,34 +17,6 @@ import type { GlobalParameters } from './App';
  * a rehab budget) are per-house by nature -- there is no sensible global for them, and
  * inventing one is how a calculator starts fabricating numbers.
  */
-
-export type ParamKey =
-  // Acquisition, shared by every mode.
-  | 'price'
-  | 'percentDown'
-  | 'interestRate'
-  | 'closingCostRate'
-  | 'pmiRate'
-  | 'additionalCashInvestment'
-  // Ongoing ownership -- rental and BRRRR.
-  | 'monthlyRent'
-  | 'propertyTaxRate'
-  | 'insuranceRate'
-  | 'vacancyRate'
-  | 'maintenanceRate'
-  | 'capExRate'
-  | 'managementRate'
-  // Rehab and resale -- flip and BRRRR.
-  | 'arv'
-  | 'rehabBudget'
-  | 'holdMonths'
-  | 'sellingCostRate'
-  | 'maoRulePercent'
-  // Refinance -- BRRRR only.
-  | 'refiLtv'
-  | 'refiRate'
-  | 'refiCostRate'
-  | 'seasoningMonths';
 
 export interface ParamDef {
   key: ParamKey;

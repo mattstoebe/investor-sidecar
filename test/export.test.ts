@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { buildWorkbook } from '../src/export';
-import type { FormulaCell } from '../src/export';
+import type { FormulaCell, HyperlinkCell } from '../src/export';
 import { DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { Comp, GlobalParameters, House } from '../src/App';
 
@@ -30,6 +30,13 @@ const at = (headers: string[], row: unknown[], header: string) => row[headers.in
 const asFormula = (value: unknown): FormulaCell => {
   expect(value).toMatchObject({ formula: expect.stringMatching(/^=/) });
   return value as FormulaCell;
+};
+const asHyperlink = (value: unknown): HyperlinkCell => {
+  expect(value).toMatchObject({
+    text: expect.any(String),
+    hyperlink: expect.stringMatching(/^https:\/\//)
+  });
+  return value as HyperlinkCell;
 };
 
 describe('two-sheet Excel model', () => {
@@ -80,6 +87,22 @@ describe('two-sheet Excel model', () => {
     expect(asFormula(at(workbook.houses.headers, row, 'Cap Rate %')).numberFormat).toBe('0.00%');
   });
 
+  it('exports a dollar down payment as an alternative input rather than a cash cap', () => {
+    const workbook = buildWorkbook([house('a', {
+      localParams: {
+        sliderValue: 2800,
+        downPaymentMode: 'dollars',
+        downPaymentDollars: 50000
+      }
+    })], globals);
+    const row = workbook.houses.rows[0];
+
+    expect(at(workbook.houses.headers, row, 'Down Payment Mode')).toBe('Dollars');
+    expect(at(workbook.houses.headers, row, 'Down Payment Input')).toBe(50000);
+    expect(asFormula(at(workbook.houses.headers, row, 'Down Payment')).formula).toContain('="Dollars"');
+    expect(workbook.houses.headers).not.toContain('Max Down');
+  });
+
   it('labels rent and sale comps and links each row back to its subject through formulas', () => {
     const workbook = buildWorkbook([house('a', {
       comps: [comp('sold', 's1', 425000), comp('rent', 'r1', 2900)]
@@ -91,6 +114,41 @@ describe('two-sheet Excel model', () => {
     expect(asFormula(at(workbook.comps.headers, sale, 'Subject Address')).resultType).toBe('string');
     expect(asFormula(at(workbook.comps.headers, sale, 'Subject Price')).formula).toContain("'Houses'!");
     expect(asFormula(at(workbook.comps.headers, rent, 'Amount Delta %')).numberFormat).toBe('0.0%');
+  });
+
+  it('embeds clickable listing links in each comparable address and link cell', () => {
+    const workbook = buildWorkbook([house('a', {
+      comps: [comp('rent', 'r1', 2900)]
+    })], globals);
+    const row = workbook.comps.rows[0];
+    const address = asHyperlink(at(workbook.comps.headers, row, 'Comp Address'));
+    const listing = asHyperlink(at(workbook.comps.headers, row, 'Comp URL'));
+
+    expect(address.text).toBe('r1 Comp St');
+    expect(address.hyperlink).toBe('https://www.redfin.com/home/r1');
+    expect(listing.text).toBe('Open listing ↗');
+    expect(listing.hyperlink).toBe(address.hyperlink);
+  });
+
+  it('exports grouped gross rent and compares a scoped comp to its unit layout', () => {
+    const groups = [
+      { id: 'two-one', label: 'Second floor', quantity: 2, beds: 2, baths: 1, monthlyRent: 1600 }
+    ];
+    const rentComp = { ...comp('rent', 'r1', 1700), unitGroupId: 'two-one', beds: '2', baths: '1' };
+    const workbook = buildWorkbook([house('a', {
+      beds: '4', baths: '2',
+      localParams: { sliderValue: 999, unitRent: { enabled: true, groups } },
+      comps: [rentComp]
+    })], globals);
+    const houseRow = workbook.houses.rows[0];
+    const compRow = workbook.comps.rows[0];
+
+    expect(at(workbook.houses.headers, houseRow, 'Monthly Rent')).toBe(3200);
+    expect(at(workbook.comps.headers, compRow, 'Unit Layout')).toBe('Second floor');
+    expect(at(workbook.comps.headers, compRow, 'Unit Quantity')).toBe(2);
+    expect(at(workbook.comps.headers, compRow, 'Subject Rent')).toBe(1600);
+    expect(asFormula(at(workbook.comps.headers, compRow, 'Beds Delta')).formula).toMatch(/-2/);
+    expect(asFormula(at(workbook.comps.headers, compRow, 'Baths Delta')).formula).toMatch(/-1/);
   });
 
   it('lets an explicit per-house tax rate override page tax in the formula precedence', () => {

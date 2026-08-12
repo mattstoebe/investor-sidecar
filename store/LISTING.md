@@ -1,139 +1,137 @@
 # Chrome Web Store submission pack
 
-Everything the dashboard asks for, drafted. Copy the fields straight across.
-Assets in this folder are **not** shipped in the extension package — `icon-source.png` is
-the 800×800 master the runtime icons in `public/images/` were resized from.
+Copy these fields into the Chrome Web Store dashboard after producing the final release ZIP.
+Files in `store/` are listing assets and are not included in the extension package.
 
-## Before you start
+## URLs
 
-- One-time $5 developer registration at
-  <https://chrome.google.com/webstore/devconsole> (needed once per Google account).
-- Privacy policy URL — **done**, paste this into the listing and the data-disclosure form:
+- Privacy policy: <https://mattstoebe.github.io/investor-sidecar/PRIVACY>
+- Support: <https://github.com/mattstoebe/investor-sidecar/issues>
 
-  ```
-  https://mattstoebe.github.io/investor-sidecar/PRIVACY
-  ```
-
-  Served by GitHub Pages from `PRIVACY.md` on `main` (see `_config.yml`). It has to be a
-  reachable URL: the store rejects a policy that is only a file in a repository. Editing
-  `PRIVACY.md` and pushing republishes it within a minute or two.
+Confirm both URLs are public before submitting.
 
 ## Build the upload
 
-```
+```sh
+npm ci
+npm run test -- --run
+npm run lint
 npm run package
 ```
 
-Produces `investor-sidecar-1.0.0.zip` from `dist/`. Upload that zip — do **not** upload a
-`.crx`, and do not upload `dist.pem`. The store signs the package itself and assigns the
-extension ID, which is why the store install gets a different ID from any sideloaded build.
+Upload `investor-sidecar-1.0.0.zip`. Do not upload a `.crx`, PEM file, source archive, or the
+repository itself.
 
-## Store listing fields
+## Store listing
 
 **Name**
 
-```
+```text
 Investor Sidecar
 ```
 
-**Summary** (132 char limit, must match `manifest.json` description)
+**Summary** — keep exactly aligned with `public/manifest.json`:
 
-```
-Analyze rental cash flow, cap rate and cash-on-cash for Redfin and Zillow listings you save, in a side panel.
+```text
+Analyze buy-and-hold, fix-and-flip and BRRRR deals on Redfin, Zillow and Homes.com listings, in a side panel.
 ```
 
-**Category**: Productivity  ·  **Language**: English (United States)
+**Category:** Productivity
+**Language:** English (United States)
 
 **Detailed description**
 
-```
-Investor Sidecar turns a Redfin or Zillow listing into an investment analysis without
-leaving the page.
+```text
+Investor Sidecar turns properties on Redfin, Zillow, and Homes.com into side-by-side real-estate investment analyses.
 
-Browse listings the way you normally do. When one looks worth a closer look, click Analyze.
-The property lands in a side panel next to the page, already modelled against your own
-assumptions — down payment, interest rate, property tax, insurance, and the rest.
+Click Analyze on a listing to save it in Chrome's side panel. Investor Sidecar applies your financing and operating assumptions, while allowing overrides for an individual property. Saved properties can refresh their listing facts when you open their detail pages.
 
 THREE STRATEGIES, ONE BOARD
-• Buy and hold — monthly cash flow, cap rate, cash-on-cash and DSCR
-• Fix and flip — rehab budget, ARV, holding costs, selling costs and maximum allowable offer
-• BRRRR — the refinance and what you leave in the deal after it
-Every saved property is analyzed under whichever strategy you pick, and you can set a
-strategy per property when one deal is different from the rest.
+• Buy and hold — cash flow, cap rate, cash-on-cash return, DSCR, and other rental metrics
+• Fix and flip — rehab, ARV, holding and selling costs, profit, ROI, and maximum allowable offer
+• BRRRR — refinance proceeds, cash left in the deal, post-refinance cash flow, and equity captured
 
-ALSO
-• Your assumptions applied across every listing at once, with per-property overrides
-• Side-by-side comparison of everything saved, sorted by the metric you care about
-• Pick which metrics show on each property card
-• Undo, for when you delete the wrong house
-• Export to Excel — one sheet per strategy, plus an index across all of them
-• Dark mode
+PROPERTY RESEARCH
+• Compare saved properties and sort by the metric that matters to you
+• Add rent and sale comparables from any supported listing site
+• Model a single monthly rent or a multifamily unit mix
+• Refresh listing facts and available public or listing-reported property-tax information
+• Show saved properties on supported listing-site maps
+
+YOUR WORK, YOUR BROWSER
+• Set global assumptions with per-property overrides
+• Undo recent edits, comp removals, and property deletions
+• Export a Houses sheet and a House Comps sheet to Excel
+• Choose card metrics and use light or dark mode
 
 PRIVACY
-Everything stays on your computer. Investor Sidecar has no accounts, no analytics and no
-servers — saved properties and settings live in your browser's local storage and are never
-transmitted anywhere. The extension runs only on Redfin and Zillow listing pages.
+Investor Sidecar has no accounts, analytics, advertising, or developer-operated data server. Saved properties, comparables, calculator inputs, preferences, and undo history are stored locally in Chrome. A first-use notice explains this before listing-page processing is enabled.
 
-Investor Sidecar is an analysis tool, not financial advice. Estimates depend on the
-assumptions you enter and on data published by the listing site. Verify the numbers before
-making an offer.
+Investor Sidecar is an independent analysis tool and is not affiliated with Redfin, Zillow, or Homes.com. It does not provide financial advice. Listing data and calculated estimates may be incomplete or inaccurate; verify all information before making an investment decision.
 ```
 
-## Privacy practices tab
+## Privacy practices
 
 **Single purpose**
 
-```
-Investor Sidecar calculates real-estate investment metrics — buy-and-hold cash flow,
-fix-and-flip returns and BRRRR outcomes — for listings the user chooses to save on Redfin
-and Zillow, and displays them in a side panel.
+```text
+Investor Sidecar analyzes and compares real-estate investment scenarios for properties the user selects while browsing Redfin, Zillow, and Homes.com.
 ```
 
 **Permission justifications**
 
 | Permission | Justification |
 | --- | --- |
-| `storage` | Saves the user's analyzed properties, their calculator assumptions and a short local undo history so the side panel keeps its contents between sessions. |
-| `sidePanel` | The calculator is displayed in Chrome's side panel next to the listing being viewed. |
-| Host access to `*.redfin.com` / `*.zillow.com` | The content script adds an "Analyze" button to listings on these two sites and reads the listing's price, address, beds, baths and square footage from the page in order to model it. The extension runs on no other sites. |
+| `storage` | Stores consent, selected properties and comparables, calculator assumptions, preferences, temporary comp-search state, and a short undo history locally so the calculator persists between sessions. |
+| `sidePanel` | Displays the calculator alongside the supported listing site. |
+| Access to `*.redfin.com`, `*.zillow.com`, and `*.homes.com` | Adds user-facing analysis and comp controls, reads selected listing facts, refreshes tracked properties from detail pages, and displays saved-property markers on supported pages. |
 
-**Remote code**: No — all code ships in the package, and the extension contacts no remote
-server. Worth stating plainly in the justification box: the only hosts it touches are the two
-it injects a button into. (The bundle's only `fetch` is Vite's modulepreload helper loading
-the extension's own packaged assets over `chrome-extension://`.)
+**Remote code:** No. All executable code is included in the uploaded package. The extension
+does not download or execute JavaScript or WebAssembly from a remote source.
 
-**Data usage disclosures** — tick nothing except as noted, then affirm all three
-certifications:
+**Data disclosures**
 
-- Personally identifiable information: **no**
-- Health, financial and payment information: **no** (the extension computes with listing
-  prices, but collects no user financial information)
-- Authentication information, personal communications, location, web history, user activity,
-  website content: **no**
-- ✅ I do not sell or transfer user data to third parties outside of the approved use cases
-- ✅ I do not use or transfer user data for purposes unrelated to my item's single purpose
-- ✅ I do not use or transfer user data to determine creditworthiness or for lending purposes
+Select every dashboard category that covers the following behavior, even though the data is
+stored locally:
 
-## Graphic assets to produce
+- **Website content:** yes — property listings, details, tax facts, and comparables.
+- **Web history / site URLs:** yes — supported listing URLs are used and saved with properties.
+- **Financial information:** yes — property prices and user-entered financing, rent, expense,
+  rehab, resale, and refinance assumptions are used for calculations. No bank, payment-card,
+  credit-report, or account data is requested.
+- **User-provided content or form data:** yes, if offered as a category — calculator inputs and
+  optional unit labels are saved locally.
+- **Authentication, communications, health, contacts, and device location:** no.
 
-Screenshots must be exactly **1280×800** or **640×400** (at least one required, up to five).
+Affirm the Limited Use certifications: no sale or unapproved transfer, no unrelated use, no
+advertising use, no creditworthiness or lending use, and no human access to locally stored
+data. Use the published privacy-policy URL.
 
-1. Side panel open beside a Zillow search-results page, with two or three saved properties
-   showing cash flow and cap rate. **This is the one that sells it — make it first.**
-2. The strategy picker, with a board showing properties under different strategies. This is
-   the headline feature now; it should not be buried at position four.
-3. A single property card expanded, showing the per-property override fields.
-4. The global assumptions panel.
-5. A Redfin detail page with the Analyze button visible in the action bar.
+## Graphic assets
 
-Optional but recommended: a 440×280 small promo tile, used if the extension gets featured.
+Required:
 
-Before screenshotting, load `dist/` unpacked, save a few real listings, and check the
-numbers are sensible — reviewers do look at these.
+- 128×128 extension icon in the ZIP — already supplied by `public/images/icon-128.png`.
+- Three 1280×800 screenshots — supplied as `screenshot-01-overview.jpg`,
+  `screenshot-02-strategies.jpg`, and `screenshot-03-unit-rents.jpg`.
+- One 440×280 small promotional image — supplied as `promo-small-440x280.png`.
 
-## After submitting
+Recommended screenshot set:
 
-Review usually takes a few business days; host permissions on two major sites sometimes draw
-a longer look. Note that **increasing** permissions in a later version triggers another
-review and requires users to re-approve, which disables the extension for them until they do
-— so any permission changes are best made before this first submission, not after.
+1. Side panel beside a supported search-results page with several analyzed properties.
+2. Mixed buy-and-hold, flip, and BRRRR properties with the strategy selector visible.
+3. Multifamily unit rents and rent comparables.
+4. Expanded property assumptions and enriched listing facts.
+5. An Analyze button visible on a supported listing detail page.
+
+Use the final unpacked build, realistic public listings, no private information, and no claims
+of endorsement by the listing sites.
+
+## Submission
+
+1. Upload the final ZIP.
+2. Complete Listing, Privacy practices, Distribution, and Test instructions.
+3. Choose **Public** visibility and **deferred publishing**.
+4. Tell reviewers to open the side panel, accept the first-use disclosure, and test Analyze
+   on any public Redfin, Zillow, or Homes.com listing.
+5. Submit for review. After approval, install the Web Store build, smoke-test it, then publish.

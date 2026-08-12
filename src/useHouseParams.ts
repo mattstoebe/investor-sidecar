@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type { House } from './App';
+import type { House } from './types';
 import { PARAM_KEYS } from './params';
 import type { ParamKey } from './params';
 
@@ -56,22 +56,25 @@ export function useHouseParams(house: House) {
   const [params, setParams] = useState<LocalParams>(() => readLocalParams(house));
 
   const paramsRef = useRef(params);
+  const extraLocalParamsRef = useRef<Record<string, unknown>>({});
   const dirty = useRef(false);
   const timer = useRef<ReturnType<typeof setTimeout>>();
   const adoptedRev = useRef(house.rev ?? 0);
 
   const { propertyID, source } = house;
 
-  const flush = useCallback(async () => {
-    if (!dirty.current) return;
+  const flush = useCallback(async (extraLocalParams?: Record<string, unknown>) => {
+    const metadata = { ...extraLocalParamsRef.current, ...(extraLocalParams ?? {}) };
+    if (!dirty.current && Object.keys(metadata).length === 0) return;
     dirty.current = false;
+    extraLocalParamsRef.current = {};
     try {
       const response = await chrome.runtime.sendMessage({
         action: 'updateLocalParams',
         propertyID,
         source,
         writer: clientId.current,
-        localParams: toStorageShape(paramsRef.current)
+        localParams: { ...toStorageShape(paramsRef.current), ...metadata }
       });
       if (response && response.ok === false) {
         console.error('Could not save local parameters:', response.reason);
@@ -82,11 +85,23 @@ export function useHouseParams(house: House) {
   }, [propertyID, source]);
 
   const setParam = useCallback((key: ParamKey, value: number | null) => {
-    setParams((prev) => {
-      const next = { ...prev, [key]: value };
-      paramsRef.current = next;
-      return next;
-    });
+    const next = { ...paramsRef.current, [key]: value };
+    paramsRef.current = next;
+    setParams(next);
+    dirty.current = true;
+    if (timer.current) clearTimeout(timer.current);
+    timer.current = setTimeout(() => { void flush(); }, SAVE_DEBOUNCE_MS);
+  }, [flush]);
+
+  /** Updates the mounted card immediately when another atomic writer owns persistence. */
+  const setParamLocally = useCallback((key: ParamKey, value: number | null) => {
+    const next = { ...paramsRef.current, [key]: value };
+    paramsRef.current = next;
+    setParams(next);
+  }, []);
+
+  const setExtraLocalParam = useCallback((key: string, value: unknown) => {
+    extraLocalParamsRef.current = { ...extraLocalParamsRef.current, [key]: value };
     dirty.current = true;
     if (timer.current) clearTimeout(timer.current);
     timer.current = setTimeout(() => { void flush(); }, SAVE_DEBOUNCE_MS);
@@ -109,6 +124,7 @@ export function useHouseParams(house: House) {
 
     const next = readLocalParams(house);
     paramsRef.current = next;
+    extraLocalParamsRef.current = {};
     setParams(next);
     dirty.current = false;
     if (timer.current) {
@@ -122,5 +138,5 @@ export function useHouseParams(house: House) {
     void flush();
   }, [flush]);
 
-  return { params, setParam, commit };
+  return { params, setParam, setParamLocally, setExtraLocalParam, commit };
 }

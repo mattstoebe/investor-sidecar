@@ -1,4 +1,4 @@
-import type { Comp } from './App';
+import type { Comp } from './types';
 
 export interface CompDotsProps {
   comps: Comp[];

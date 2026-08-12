@@ -16,7 +16,8 @@ house sheet plus a house-by-comp sheet. See [docs/calculator-modes.md](docs/calc
 mode is defined and what it takes to add one.
 
 Everything is stored locally in `chrome.storage.local`. There are no accounts, no analytics
-and no servers. See [PRIVACY.md](PRIVACY.md).
+and no servers. On first use, the extension explains its supported-site access and remains
+disabled until you choose **Continue**. See [PRIVACY.md](PRIVACY.md).
 
 ## Development
 
