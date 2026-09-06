@@ -1,7 +1,10 @@
+import { useId } from 'react';
 import type { OperatingBreakdown } from '../analysis';
 import { ParamField } from '../fields';
 import { formatMoney, formatPercent } from '../format';
-import type { GlobalParameters, ParamKey } from '../types';
+import type { PropertyTaxResolution } from '../listing-tax';
+import type { PropertyTaxBaseline } from '../property-tax-baselines';
+import type { GlobalParameters, ParamKey, TaxHistoryEntry, TaxValueSource } from '../types';
 
 export interface FinancingBreakdown {
   costs: Array<{ label: string; value: number }>;
@@ -24,7 +27,18 @@ export default function ExpensesSection({
   globalParams,
   valueAt,
   setParam,
-  commit
+  commit,
+  taxResolution,
+  taxValueSource,
+  taxBaseline,
+  taxRateValue,
+  taxRateIsOverridden,
+  taxHistoryOptions,
+  taxHistoryYear,
+  onTaxValueSourceChange,
+  onTaxHistoryYearChange,
+  onPropertyTaxRateChange,
+  demoHighlighted = false
 }: {
   operating: OperatingBreakdown | null;
   financing: FinancingBreakdown | null;
@@ -33,11 +47,104 @@ export default function ExpensesSection({
   valueAt: (key: ParamKey) => number | null;
   setParam: (key: ParamKey, value: number | null) => void;
   commit: () => Promise<void>;
+  taxResolution: PropertyTaxResolution;
+  taxValueSource: TaxValueSource;
+  taxBaseline: PropertyTaxBaseline | null;
+  taxRateValue: number | null;
+  taxRateIsOverridden: boolean;
+  taxHistoryOptions: TaxHistoryEntry[];
+  taxHistoryYear: number | null;
+  onTaxValueSourceChange: (value: TaxValueSource) => void;
+  onTaxHistoryYearChange: (year: number) => void;
+  onPropertyTaxRateChange: (value: number | null) => void;
+  demoHighlighted?: boolean;
 }) {
+  const taxBasisId = useId();
+  const taxYearId = useId();
+  const taxControls = (
+    <div className={`space-y-2 rounded-md border border-gray-200 p-3 dark:border-gray-700 ${demoHighlighted
+      ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800' : ''}`}>
+      <div className="flex items-center justify-between gap-3">
+        <label htmlFor={taxBasisId} className="text-sm font-medium text-gray-700 dark:text-gray-200">
+          Tax basis
+        </label>
+        <select
+          id={taxBasisId}
+          aria-label="Property tax basis"
+          value={taxValueSource}
+          onChange={(event) => onTaxValueSourceChange(event.target.value as TaxValueSource)}
+          className="min-w-0 max-w-[65%] rounded border border-gray-300 bg-white px-2 py-1 text-sm text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+        >
+          <option value="zip" disabled={!taxBaseline}>
+            {taxBaseline ? 'Underwriting estimate' : 'Underwriting estimate (unavailable)'}
+          </option>
+          <option value="rate">Manual rate</option>
+          <option value="history" disabled={taxHistoryOptions.length === 0}>Paid history (not post-sale)</option>
+        </select>
+      </div>
+      {taxValueSource === 'history' && taxHistoryOptions.length > 0 && (
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor={taxYearId} className="text-sm text-gray-600 dark:text-gray-300">Paid tax year</label>
+          <select
+            id={taxYearId}
+            aria-label="Paid property tax year"
+            value={taxHistoryYear ?? taxHistoryOptions[0].year}
+            onChange={(event) => onTaxHistoryYearChange(Number(event.target.value))}
+            className="min-w-0 max-w-[65%] rounded border border-gray-300 bg-white px-2 py-1 text-sm text-gray-700 dark:border-gray-600 dark:bg-gray-800 dark:text-gray-200"
+          >
+            {taxHistoryOptions.map((entry) => (
+              <option key={entry.year} value={entry.year}>{entry.year} · ${formatMoney(entry.annualAmount ?? 0)}</option>
+            ))}
+          </select>
+        </div>
+      )}
+      <p className={`text-xs ${taxResolution.source === 'paid-history'
+        ? 'font-medium text-amber-700 dark:text-amber-300'
+        : taxResolution.source === 'missing'
+          ? 'text-red-600 dark:text-red-400'
+          : 'text-gray-500 dark:text-gray-400'}`}>
+        Using: {taxResolution.label}
+      </p>
+      {taxValueSource === 'zip' && taxBaseline && (
+        <div className="space-y-1 text-[11px] leading-snug text-gray-500 dark:text-gray-400">
+          {(taxBaseline.evidence ?? []).map((evidence, index) => (
+            <div key={`${evidence.geography}-${evidence.geographyLabel}-${evidence.sourceLabel}`}
+              className="flex items-start justify-between gap-2">
+              <span>
+                {index === (taxBaseline.evidence ?? []).indexOf(taxBaseline.selectedEvidence!)
+                  ? 'Using · ' : ''}
+                {evidence.geographyLabel} · {evidence.sourceLabel}
+              </span>
+              <a href={evidence.sourceUrl} target="_blank" rel="noreferrer"
+                className="shrink-0 font-medium text-blue-600 hover:underline dark:text-blue-400"
+                title={evidence.matchDetail}>
+                {(evidence.effectiveRate * 100).toFixed(2)}%
+              </a>
+            </div>
+          ))}
+          {(!taxBaseline.evidence || taxBaseline.evidence.length === 0) && (
+            <p>ZIP {taxBaseline.zip} paid-tax baseline: {(taxBaseline.effectiveRate * 100).toFixed(2)}%</p>
+          )}
+          {(taxBaseline.matchNotes ?? []).map((note) => <p key={note}>{note}</p>)}
+          <p>Highest matched baseline applied to purchase price · not an assessor quote</p>
+        </div>
+      )}
+      <ParamField paramKey="propertyTaxRate" value={taxRateValue} globals={globalParams}
+        isOverridden={taxRateIsOverridden}
+        onChange={onPropertyTaxRateChange} onCommit={commit} />
+    </div>
+  );
+
   if (!operating || !financing) {
     return (
-      <div className="mt-4 pl-4 border-l-2 border-gray-200 dark:border-gray-600">
-        <p className="text-sm text-amber-700 dark:text-amber-300">{analysisReason}</p>
+      <div className="mt-4 space-y-3 pl-4 border-l-2 border-gray-200 dark:border-gray-600">
+        {analysisReason && <p className="text-sm text-amber-700 dark:text-amber-300">{analysisReason}</p>}
+        {taxResolution.annualAmount !== null && (
+          <Line label="Property Tax" value={`$${formatMoney(taxResolution.annualAmount / 12)}`} />
+        )}
+        {taxControls}
+        <ParamField paramKey="insuranceRate" value={valueAt('insuranceRate')} globals={globalParams}
+          onChange={(value) => setParam('insuranceRate', value)} onCommit={commit} />
       </div>
     );
   }
@@ -58,8 +165,7 @@ export default function ExpensesSection({
       <div className="space-y-2">
         <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Operating expenses</span>
         <Line label="Property Tax" value={`$${formatMoney(operating.propertyTax)}`} />
-        <ParamField paramKey="propertyTaxRate" value={valueAt('propertyTaxRate')} globals={globalParams}
-          onChange={(value) => setParam('propertyTaxRate', value)} onCommit={commit} />
+        {taxControls}
         <Line label="Insurance" value={`$${formatMoney(operating.insurance)}`} />
         <ParamField paramKey="insuranceRate" value={valueAt('insuranceRate')} globals={globalParams}
           onChange={(value) => setParam('insuranceRate', value)} onCommit={commit} />

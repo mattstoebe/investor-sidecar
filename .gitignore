@@ -34,4 +34,5 @@ investor-sidecar-*/
 
 outputs/*
 docs/*
+!docs/demo-mode-design.md
 store/*

@@ -149,6 +149,14 @@ describe('resolveParams', () => {
     if (!result.ok) expect(result.reason).toMatch(/Maintenance rate/);
   });
 
+  it('rejects vacancy or management shares above 100%', () => {
+    for (const key of ['vacancyRate', 'managementRate'] as const) {
+      const result = resolveParams('$400,000', 0, { [key]: 101 }, fullGlobals);
+      expect(result.ok).toBe(false);
+      if (!result.ok) expect(result.reason).toMatch(/100% or less/);
+    }
+  });
+
   it('keeps page-reported annual tax as a fixed amount when no rate override exists', () => {
     const result = resolveParams('$400,000', 0, {}, bareGlobals, 6000);
     expect(result.ok).toBe(true);
@@ -159,6 +167,14 @@ describe('resolveParams', () => {
     const result = resolveParams('$400,000', 0, { propertyTaxRate: 2 }, bareGlobals, 6000);
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.params.annualPropertyTax).toBeNull();
+  });
+
+  it('resolves per-house closing-cost and PMI overrides when stored', () => {
+    const result = resolveParams('$400,000', 0, { closingCostRate: 1, pmiRate: 0.2 }, fullGlobals);
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(result.params.closingCostRate).toBe(1);
+    expect(result.params.pmiRate).toBe(0.2);
   });
 });
 
@@ -197,6 +213,14 @@ describe('analyzeHouse - bare model (all rates at 0)', () => {
     );
     expect(result.ok).toBe(true);
     if (result.ok) expect(result.analysis.propertyTax).toBeCloseTo(666.67, 2);
+  });
+
+  it('refuses to model a silent zero when neither an estimate nor a tax rate exists', () => {
+    const result = analyzeHouse(
+      '$400,000', 0, { monthlyRent: 3000 }, { ...bareGlobals, propertyTaxRate: null }
+    );
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.reason).toMatch(/post-sale property-tax estimate/i);
   });
 
   // Was Infinity, and rendered to the user as the string "Infinity%".

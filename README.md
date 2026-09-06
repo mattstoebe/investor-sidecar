@@ -30,6 +30,9 @@ npm run build   # production build into dist/
 npm run test    # unit tests (vitest)
 npm run lint    # eslint
 npm run harness # the panel at real side-panel widths, in a real browser
+npm run tax-baselines # refresh the bundled Census ZIP tax-rate CSV
+npm run tax-market-rates # refresh city/county rates and the ZIP/county crosswalk
+npm run tax-calculator-rates # refresh calculator-published county rates
 ```
 
 ### Checking the panel visually
@@ -63,7 +66,7 @@ in the page's DOM which build is actually loaded.
 
 | Path | What lives there |
 | --- | --- |
-| `src/` | The side panel — React, TypeScript. `App.tsx` is the panel, `analysis.ts`/`metrics.ts`/`modes.ts` the calculations, `export.ts` the spreadsheet. |
+| `src/` | The side panel — React, TypeScript. `App.tsx` is the panel, `analysis.ts`/`metrics.ts`/`modes.ts` own calculations, and `download-report.ts`/`report-workbook.ts` own the production spreadsheet. |
 | `public/scripts/` | Service worker (`background.js`) and content scripts. Plain JS, copied verbatim into the build. |
 | `public/scripts/sites/` | Per-site adapters. All Redfin-, Zillow-, and Homes.com-specific selectors live here; `content.js` is site-agnostic. |
 | `public/manifest.json` | Extension manifest (MV3). |
@@ -71,23 +74,55 @@ in the page's DOM which build is actually loaded.
 
 ## Enrichment
 
-Opening a tracked property's detail page refreshes listing facts from that site, including
-the public annual property-tax history when available. The side-panel sparkle button opens
-that page explicitly. Page facts merge into the latest stored record without touching comps
-or user-entered assumptions. Calculations use a per-house tax-rate override first, then the
-page-reported annual tax, then the global tax-rate fallback.
+Opening a tracked property's detail page refreshes non-tax listing facts from that site, such
+as coordinates and property details. The side-panel sparkle button opens that page explicitly,
+but Sidecar never scrolls it automatically and enrichment deliberately ignores property-tax
+fields. Page facts merge into the latest stored record without touching comps or user-entered
+assumptions.
 
-## The retired tax and rent service
+## Property-tax underwriting baselines
+
+The side panel and Excel exports combine current AssessorSearch property-record rollups for
+cities and counties, county rates published by SmartAsset's calculator pages, the 2024 ACS
+5-year paid-tax baseline for ZIP Code Tabulation Areas, and the Census ZCTA-to-county
+relationship file. An
+address is parsed from its trailing `city, ST ZIP`; ZIP-to-county relationships are derived from
+the Census crosswalk instead of guessed from the city name. If a ZIP materially crosses county
+lines, each matching county is retained and the ambiguity is disclosed.
+
+The default **Underwriting estimate** is the highest valid matched city, county, or ZIP rate,
+applied to purchase price. Every candidate, match explanation, source, and source date remains
+visible in the panel and workbook. There is no hidden uplift. A per-house rate edit is stored
+separately from the manual/global tax assumption, so changing sources is reversible. Previously
+captured site estimates and paid history remain evidence only and are never refreshed by Enrich.
+
+Refresh it after a new ACS 5-year release with `npm run tax-baselines`. The generator downloads
+the two official table-based Summary File tables, preserves source vintage and margins of
+error, and assigns a high/medium/low confidence flag. A ZCTA approximates a USPS ZIP, and the
+rate reflects existing owner-occupied taxes rather than a guaranteed investor or post-sale
+bill, so the workbook labels it as a baseline rather than an official quote.
+
+Refresh the city/county and crosswalk files with `npm run tax-market-rates`. That generator
+downloads the published AssessorSearch city/county CSVs and the official Census 2020
+ZCTA-to-county relationship file, then writes compact runtime files. These are area baselines,
+not statutory millage rates or parcel-specific post-sale assessments; an eventual assessor
+integration can override them without changing the manual or paid-history choices.
+
+`npm run tax-calculator-rates` applies one parser to every state calculator page, matches county
+names to FIPS codes from the market-rate file, and stores only rows that match deterministically.
+There are no city, county, state, or rate exceptions in the calculation.
+
+## The retired rent service
 
 Removed before the store release. It fetched an unauthenticated service over plain http on a
 user-configured `localhost` URL — not something to ship to strangers, and the setting was
 broken by construction for anyone not running the service themselves. It is coming back with
 real auth.
 
-The panel-side half was deliberately kept and still compiles: `House.rentEstimate` /
-`apiTaxRate` and the rent-distribution chart in `src/RentChart.tsx` render whenever a house
-carries those fields. So restoring the feature is a service-worker and server change, not a
-panel rewrite — write the fields into storage via `mergeEnrichmentIntoLatest`
+The panel-side half was deliberately kept and still compiles: `House.rentEstimate` and the
+rent-distribution chart in `src/RentChart.tsx` render whenever a house carries those fields.
+Property tax is intentionally excluded from this path. Restoring rent enrichment is a
+service-worker and server change, not a panel rewrite — write the rent fields into storage via `mergeEnrichmentIntoLatest`
 (`public/scripts/house-storage.js`, unused today but still tested, because the write-back
 race it solves is the non-obvious part). `git log -- public/scripts/background.js` has the
 removed client; treat its transport as a sketch.

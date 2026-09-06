@@ -1,9 +1,9 @@
 {
     "manifest_version": 3,
-    "version": "1.0.0",
+    "version": "1.0.2",
     "minimum_chrome_version": "114",
-    "name": "Investor Sidecar",
-    "description": "Analyze buy-and-hold, fix-and-flip and BRRRR deals on Redfin, Zillow and Homes.com listings, in a side panel.",
+    "name": "Investor Sidecar: Real Estate Deal Analyzer",
+    "description": "Rental, BRRRR & flip deal analyzer for Zillow, Redfin & Homes.com. Cash flow, cap rate, CoC, DSCR, comps — free, no account.",
     "permissions": ["storage", "sidePanel"],
     "icons": {
         "16": "images/icon-16.png",

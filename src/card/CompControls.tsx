@@ -14,7 +14,7 @@ const SITE_NAMES: Record<CompSearchSource, string> = {
 const SOURCES: Array<{ id: CompSearchSource; label: string; className: string }> = [
   { id: 'redfin', label: 'Redfin', className: 'text-red-600 dark:text-red-400' },
   { id: 'zillow', label: 'Zillow', className: 'text-blue-600 dark:text-blue-400' },
-  { id: 'homes', label: 'Homes', className: 'text-emerald-600 dark:text-emerald-400' }
+  { id: 'homes', label: 'Homes.com', className: 'text-emerald-600 dark:text-emerald-400' }
 ];
 
 const compKey = (comp: Comp) => [
@@ -114,16 +114,21 @@ export function CompSummary({ comps, onPick, onRemove, defaultStatistic = 'media
   );
 }
 
-export function CompSearchLinks({ kind, subjectSource, onStart, contextLabel, testIdSuffix = '' }: {
+export function CompSearchLinks({ kind, onStart, contextLabel, testIdSuffix = '', demoHighlighted = false }: {
   kind: 'rent' | 'sold';
-  subjectSource: CompSearchSource;
   onStart: (source: CompSearchSource) => void;
   contextLabel?: string;
   testIdSuffix?: string;
+  demoHighlighted?: boolean;
 }) {
   const label = kind === 'rent' ? 'rent' : 'sale';
   return (
-    <div className="flex flex-wrap items-center gap-2 text-xs" aria-label={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on a site`}>
+    <div
+      className={`flex flex-wrap items-center gap-1.5 text-xs ${demoHighlighted
+        ? 'rounded-md ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800'
+        : ''}`}
+      aria-label={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on a site`}
+    >
       {SOURCES.map((source) => (
         <button
           key={source.id}
@@ -131,7 +136,7 @@ export function CompSearchLinks({ kind, subjectSource, onStart, contextLabel, te
           title={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on ${source.label}`}
           aria-label={`Find ${label} comps${contextLabel ? ` for ${contextLabel}` : ''} on ${source.label}`}
           data-testid={`find-${label}-comps-${source.id}${testIdSuffix}`}
-          className={`${source.className} hover:underline ${source.id === subjectSource ? 'font-semibold underline underline-offset-2' : ''}`}
+          className={`rounded border border-gray-200 bg-gray-100 px-2 py-1 font-medium transition-colors hover:border-gray-300 hover:bg-gray-200 dark:border-gray-700 dark:bg-gray-800 dark:hover:bg-gray-700 ${source.className}`}
           onClick={() => onStart(source.id)}
         >
           {source.label}

@@ -24,16 +24,20 @@ repository itself.
 
 ## Store listing
 
-**Name**
+**Name** — must also be changed in `public/manifest.json` (`name`), which is what the store
+indexes. Max 45 characters. The old name was pure brand and matched no search query; measured
+2026-09-05, the extension did not appear in results for `real estate deal analyzer`,
+`rental property calculator`, or `BRRRR`.
 
 ```text
-Investor Sidecar
+Investor Sidecar: Real Estate Deal Analyzer
 ```
 
-**Summary** — keep exactly aligned with `public/manifest.json`:
+**Summary** — keep exactly aligned with `public/manifest.json` (`description`). Max 132
+characters; this one is 126.
 
 ```text
-Analyze buy-and-hold, fix-and-flip and BRRRR deals on Redfin, Zillow and Homes.com listings, in a side panel.
+Rental, BRRRR & flip deal analyzer for Zillow, Redfin & Homes.com. Cash flow, cap rate, CoC, DSCR, comps — free, no account.
 ```
 
 **Category:** Productivity
@@ -41,8 +45,14 @@ Analyze buy-and-hold, fix-and-flip and BRRRR deals on Redfin, Zillow and Homes.c
 
 **Detailed description**
 
+The first paragraph is the only part shown before "Read more", so it carries the search terms
+and the reason to install. The live listing as of 2026-09-05 contained two typos ("direclty",
+"cant bet trusted") — those are fixed here.
+
 ```text
-Investor Sidecar turns properties on Redfin, Zillow, and Homes.com into side-by-side real-estate investment analyses.
+Investor Sidecar is a free real estate deal analyzer for Zillow, Redfin, and Homes.com. Click Analyze on any listing and it lands in Chrome's side panel with cash flow, cap rate, cash-on-cash, and DSCR calculated at your own assumptions — rental, BRRRR, or fix-and-flip. No account, no signup.
+
+Other tools jump straight from a house to a go/no-go score. Real estate investing is expensive and has a low margin of error, and a tool that blindly hands you a verdict can't be trusted. Instead we come alongside you with step-by-step speedups and analytics enrichments, so you reach the right decision faster.
 
 Click Analyze on a listing to save it in Chrome's side panel. Investor Sidecar applies your financing and operating assumptions, while allowing overrides for an individual property. Saved properties can refresh their listing facts when you open their detail pages.
 
@@ -61,8 +71,11 @@ PROPERTY RESEARCH
 YOUR WORK, YOUR BROWSER
 • Set global assumptions with per-property overrides
 • Undo recent edits, comp removals, and property deletions
-• Export a Houses sheet and a House Comps sheet to Excel
+• Export a full Excel workbook: a portfolio sheet, one sheet per property, and a comps sheet, with live formulas you can keep editing
 • Choose card metrics and use light or dark mode
+
+COMING LATER
+Live market-driven property analysis, suggested comps you confirm, and data enrichment alongside the tools above.
 
 PRIVACY
 Investor Sidecar has no accounts, analytics, advertising, or developer-operated data server. Saved properties, comparables, calculator inputs, preferences, and undo history are stored locally in Chrome. A first-use notice explains this before listing-page processing is enabled.

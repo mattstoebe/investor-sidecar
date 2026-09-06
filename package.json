@@ -1,7 +1,7 @@
 {
   "name": "investor-sidecar",
   "private": true,
-  "version": "1.0.0",
+  "version": "1.0.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -9,8 +9,11 @@
     "test": "vitest",
     "lint": "eslint .",
     "preview": "vite preview",
-    "package": "npm run build && cd dist && zip -r -FS ../investor-sidecar-$npm_package_version.zip . -x '.*' -x '__MACOSX'",
-    "harness": "npm run build && cp tools/panel-harness.html dist/ && echo 'Serving panel harness at http://127.0.0.1:8899/panel-harness.html (ctrl-c to stop)' && cd dist && python3 -m http.server 8899"
+    "package": "npm run build && cd dist && zip -r -FS ../investor-sidecar-$npm_package_version.zip . -x '.*' -x '*/.*' -x '__MACOSX' -x '*.d.ts'",
+    "harness": "npm run build && cp tools/panel-harness.html dist/ && echo 'Serving panel harness at http://127.0.0.1:8899/panel-harness.html (ctrl-c to stop)' && cd dist && python3 -m http.server 8899",
+    "tax-baselines": "node scripts/generate-property-tax-baselines.mjs",
+    "tax-market-rates": "node scripts/generate-property-tax-market-rates.mjs",
+    "tax-calculator-rates": "node scripts/generate-property-tax-calculator-rates.mjs"
   },
   "dependencies": {
     "exceljs": "^4.4.0",

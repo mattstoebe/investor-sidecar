@@ -49,10 +49,10 @@ const DEFS: ParamDef[] = [
   { key: 'monthlyRent', label: 'Monthly rent', unit: 'dollar' },
   { key: 'propertyTaxRate', label: 'Property tax', unit: 'percent', max: 10, inheritsFrom: 'propertyTaxRate' },
   { key: 'insuranceRate', label: 'Insurance', unit: 'percent', max: 5, inheritsFrom: 'insuranceRate' },
-  { key: 'vacancyRate', label: 'Vacancy', unit: 'percent', inheritsFrom: 'vacancyRate' },
+  { key: 'vacancyRate', label: 'Vacancy', unit: 'percent', max: 100, inheritsFrom: 'vacancyRate' },
   { key: 'maintenanceRate', label: 'Maintenance', unit: 'percent', inheritsFrom: 'maintenanceRate' },
   { key: 'capExRate', label: 'CapEx', unit: 'percent', inheritsFrom: 'capExRate' },
-  { key: 'managementRate', label: 'Management', unit: 'percent', inheritsFrom: 'managementRate' },
+  { key: 'managementRate', label: 'Management', unit: 'percent', max: 100, inheritsFrom: 'managementRate' },
 
   {
     key: 'arv', label: 'After-repair value', unit: 'dollar', placeholder: 'e.g. 520,000',

@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error -- plain JS module shipped as-is to the service worker, no types.
 import { isSameCompTarget, mergeCompSession } from '../public/scripts/comp-session.js';
@@ -15,6 +17,12 @@ const session = (overrides: Record<string, unknown> = {}) => ({
 });
 
 describe('multi-source comp sessions', () => {
+  it('serializes starts, ends, reads, and tab membership through one worker queue', () => {
+    const worker = readFileSync(resolve(__dirname, '../public/scripts/background.js'), 'utf8');
+    expect(worker).not.toContain('compSessionStartQueue');
+    expect(worker.match(/queueCompSession\(/g)?.length).toBeGreaterThanOrEqual(6);
+  });
+
   it('treats provider changes as the same hunt for one subject and unit', () => {
     expect(isSameCompTarget(
       session(),

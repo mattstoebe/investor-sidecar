@@ -63,7 +63,7 @@ export function useNumericTextBuffer(
 }
 
 export function ParamField({
-  paramKey, value, globals, onChange, onCommit, testId, placeholder
+  paramKey, value, globals, onChange, onCommit, testId, placeholder, isOverridden: overriddenProp
 }: {
   paramKey: ParamKey;
   value: number | null;
@@ -72,6 +72,7 @@ export function ParamField({
   onCommit?: () => void;
   testId?: string;
   placeholder?: string;
+  isOverridden?: boolean;
 }) {
   const def = PARAMS[paramKey];
   const inherited = inheritedValue(paramKey, globals);
@@ -82,7 +83,7 @@ export function ParamField({
     format: isMoney ? (v) => `$${v.toLocaleString()}` : undefined,
     onCommit
   });
-  const isOverridden = value !== null && value !== undefined;
+  const isOverridden = overriddenProp ?? (value !== null && value !== undefined);
   const suffix = def.unit === 'percent' ? '%' : def.unit === 'months' ? 'mo' : null;
 
   return (

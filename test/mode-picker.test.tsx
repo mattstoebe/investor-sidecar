@@ -185,9 +185,11 @@ describe('a card showing a flip', () => {
     render(<HouseCard house={flipHouse()} globalParams={globalParams} />);
     expect(screen.getByTestId('toggle-rehab')).toBeInTheDocument();
     expect(screen.getByTestId('toggle-resale')).toBeInTheDocument();
-    // No rent row: a flip has no tenant.
+    // No rent row: a flip has no tenant. It still needs tax/insurance holding assumptions.
     expect(screen.queryByTestId('rent-field')).not.toBeInTheDocument();
-    expect(screen.queryByTestId('toggle-expenses')).not.toBeInTheDocument();
+    expect(screen.getByTestId('toggle-expenses')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('toggle-expenses'));
+    expect(screen.getByLabelText('Property tax basis')).toBeInTheDocument();
   });
 
   it('renders its own inputs from the registry', () => {

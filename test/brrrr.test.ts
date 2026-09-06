@@ -52,18 +52,18 @@ describe('the refinance', () => {
     expect(ok(run()).newLoan).toBeCloseTo(520000 * 0.75, 6);
   });
 
-  it('pays off what is still owed on the original loan', () => {
+  it('does not invent principal paydown on an interest-only acquisition loan', () => {
     const a = ok(run());
-    // 12 months of amortization on a $320k loan: a little below the original balance.
-    expect(a.originalLoanPayoff).toBeLessThan(320000);
-    expect(a.originalLoanPayoff).toBeGreaterThan(310000);
+    expect(a.originalLoanPayoff).toBe(320000);
   });
 
-  it('waits out the seasoning period before lending against the new value', () => {
+  it('charges acquisition carry throughout the seasoning period', () => {
     const none = ok(run({ seasoningMonths: 0 }));
     const long = ok(run({ seasoningMonths: 18 }));
-    // More seasoning means more amortization, so less is owed at payoff.
-    expect(long.originalLoanPayoff).toBeLessThan(none.originalLoanPayoff);
+    expect(long.originalLoanPayoff).toBe(none.originalLoanPayoff);
+    expect(long.holdingCosts - none.holdingCosts).toBeCloseTo(18 * none.monthlyHoldingCost, 6);
+    expect(long.phaseACashInvested - none.phaseACashInvested)
+      .toBeCloseTo(18 * none.monthlyHoldingCost, 6);
   });
 
   it('returns the new loan less the payoff and the cost of getting it', () => {
@@ -162,6 +162,11 @@ describe('brrrr validation', () => {
 
   it('needs a rehab period of at least a month', () => {
     expect(analyzeBrrrr('$400,000', 0, {}, globals, inputs({ holdMonths: 0 })).ok).toBe(false);
+  });
+
+  it('rejects negative refinance costs or seasoning time', () => {
+    expect(analyzeBrrrr('$400,000', 0, {}, globals, inputs({ refiCostRate: -1 })).ok).toBe(false);
+    expect(analyzeBrrrr('$400,000', 0, {}, globals, inputs({ seasoningMonths: -1 })).ok).toBe(false);
   });
 
   it('reports an unreadable price rather than throwing', () => {

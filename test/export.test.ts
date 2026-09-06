@@ -3,6 +3,7 @@ import { buildWorkbook } from '../src/export';
 import type { FormulaCell, HyperlinkCell } from '../src/export';
 import { DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { Comp, GlobalParameters, House } from '../src/App';
+import type { PropertyTaxBaseline } from '../src/property-tax-baselines';
 
 const globals: GlobalParameters = { ...DEFAULT_GLOBAL_PARAMETERS, propertyTaxRate: 1.2 };
 
@@ -27,6 +28,18 @@ const house = (id: string, overrides: Partial<House> = {}): House => ({
 });
 
 const at = (headers: string[], row: unknown[], header: string) => row[headers.indexOf(header)];
+const columnName = (index: number) => {
+  let value = index + 1;
+  let result = '';
+  while (value > 0) {
+    value -= 1;
+    result = String.fromCharCode(65 + value % 26) + result;
+    value = Math.floor(value / 26);
+  }
+  return result;
+};
+const cellRef = (headers: string[], header: string, row = 2) =>
+  `${columnName(headers.indexOf(header))}${row}`;
 const asFormula = (value: unknown): FormulaCell => {
   expect(value).toMatchObject({ formula: expect.stringMatching(/^=/) });
   return value as FormulaCell;
@@ -53,13 +66,15 @@ describe('two-sheet Excel model', () => {
     expect(workbook.comps.rows.every((row) => row.length === workbook.comps.headers.length)).toBe(true);
   });
 
-  it('includes enriched listing and public tax facts without confusing estimates for annual tax', () => {
+  it('exports paid history and post-sale estimates as separate tax facts', () => {
     const workbook = buildWorkbook([house('a', {
       details: {
         enrichedAt: Date.UTC(2026, 7, 3), propertyType: 'Single Family', yearBuilt: 1925,
         tax: {
           year: 2025, annualAmount: 6200, assessedValue: 355000,
-          estimatedMonthlyAmount: 900, sourceLabel: 'Redfin tax history',
+          estimatedMonthlyAmount: 900,
+          annualSourceLabel: 'Redfin tax history',
+          estimatedSourceLabel: 'Redfin payment estimate',
           history: [{ year: 2025, annualAmount: 6200, assessedValue: 355000 }]
         },
         extraFacts: [{ label: 'Heating', value: 'Forced air' }]
@@ -68,8 +83,10 @@ describe('two-sheet Excel model', () => {
     const row = workbook.houses.rows[0];
 
     expect(at(workbook.houses.headers, row, 'Property Type')).toBe('Single Family');
-    expect(at(workbook.houses.headers, row, 'Reported Annual Tax')).toBe(6200);
-    expect(at(workbook.houses.headers, row, 'Estimated Monthly Tax')).toBe(900);
+    expect(at(workbook.houses.headers, row, 'Paid Annual Tax')).toBe(6200);
+    expect(at(workbook.houses.headers, row, 'Estimated Post-sale Monthly Tax')).toBe(900);
+    expect(at(workbook.houses.headers, row, 'Paid Tax Source')).toBe('Redfin tax history');
+    expect(at(workbook.houses.headers, row, 'Estimated Tax Source')).toBe('Redfin payment estimate');
     expect(String(at(workbook.houses.headers, row, 'Other Listing Facts'))).toContain('Heating: Forced air');
   });
 
@@ -80,8 +97,11 @@ describe('two-sheet Excel model', () => {
     })], globals);
     const row = workbook.houses.rows[0];
 
-    expect(asFormula(at(workbook.houses.headers, row, 'Effective Annual Tax')).formula)
-      .toMatch(/^=IF\(.+<>"",.+\/100,IF\(.+<>"",.+,.+\/100\)\)$/);
+    const taxFormula = asFormula(at(workbook.houses.headers, row, 'Effective Annual Tax')).formula;
+    expect(taxFormula).not.toContain(cellRef(workbook.houses.headers, 'Estimated Post-sale Annual Tax'));
+    expect(taxFormula).not.toContain(cellRef(workbook.houses.headers, 'Estimated Post-sale Monthly Tax'));
+    expect(taxFormula).toContain(`${cellRef(workbook.houses.headers, 'Tax Basis')}="Paid history"`);
+    expect(at(workbook.houses.headers, workbook.houses.rows[0], 'Tax Basis')).toBe('Manual rate');
     expect(asFormula(at(workbook.houses.headers, row, 'Monthly P&I')).formula).toContain('PMT(');
     expect(asFormula(at(workbook.houses.headers, row, 'Average Sale Comp')).formula).toContain('AVERAGEIFS');
     expect(asFormula(at(workbook.houses.headers, row, 'Cap Rate %')).numberFormat).toBe('0.00%');
@@ -164,5 +184,38 @@ describe('two-sheet Excel model', () => {
 
     expect(formulaCell.formula).toContain('/100');
     expect(at(workbook.houses.headers, workbook.houses.rows[0], 'Tax Rate Override %')).toBe(2);
+  });
+
+  it('never uses paid tax history as the projected expense fallback', () => {
+    const workbook = buildWorkbook([house('a', {
+      details: { tax: { annualAmount: 1200, year: 2025 } }
+    })], globals);
+    const formulaCell = asFormula(at(
+      workbook.houses.headers,
+      workbook.houses.rows[0],
+      'Effective Annual Tax'
+    ));
+
+    expect(formulaCell.formula).toContain(`${cellRef(workbook.houses.headers, 'Tax Basis')}="Paid history"`);
+    expect(at(workbook.houses.headers, workbook.houses.rows[0], 'Tax Basis')).toBe('Manual rate');
+    expect(formulaCell.formula).toContain(cellRef(workbook.houses.headers, 'Global Tax Rate %'));
+  });
+
+  it('defaults the spreadsheet to an editable underwriting baseline when available', () => {
+    const baselines = new Map<string, PropertyTaxBaseline>([['75210', {
+      zip: '75210', effectiveRate: 0.00956432,
+      aggregateTax: 1243800, aggregateHomeValue: 130045800,
+      relativeMarginOfError: 0.580928, confidence: 'low', vintage: 2024
+    }]]);
+    const workbook = buildWorkbook([house('a')], globals, baselines);
+    const row = workbook.houses.rows[0];
+
+    expect(at(workbook.houses.headers, row, 'ZIP Code')).toBe('75210');
+    expect(at(workbook.houses.headers, row, 'Underwriting Tax Baseline %')).toBeCloseTo(0.956432);
+    expect(at(workbook.houses.headers, row, 'Underwriting Tax Geography')).toBe('ZIP 75210');
+    expect(at(workbook.houses.headers, row, 'Tax Basis')).toBe('Underwriting estimate');
+    const formulaCell = asFormula(at(workbook.houses.headers, row, 'Effective Annual Tax'));
+    expect(formulaCell.formula).toContain(`${cellRef(workbook.houses.headers, 'Tax Basis')}="Underwriting estimate"`);
+    expect(formulaCell.formula).toContain(cellRef(workbook.houses.headers, 'Underwriting Tax Baseline %'));
   });
 });

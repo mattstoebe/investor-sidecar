@@ -33,6 +33,7 @@
       // (the panel only handles updateSidePanel), so broadcasting to both is safe.
       const store = {};
       const listeners = [];
+      const storageListeners = [];
       const noOpEvent = { addListener: () => {}, removeListener: () => {} };
 
       function get(keys, cb) {
@@ -43,7 +44,12 @@
         return Promise.resolve(out);
       }
       function set(items, cb) {
-        for (const [k, v] of Object.entries(items)) store[k] = structuredClone(v);
+        const changes = {};
+        for (const [k, v] of Object.entries(items)) {
+          changes[k] = { oldValue: store[k], newValue: structuredClone(v) };
+          store[k] = structuredClone(v);
+        }
+        for (const listener of [...storageListeners]) listener(changes, 'local');
         if (cb) { cb(); return; }
         return Promise.resolve();
       }
@@ -68,14 +74,27 @@
             get,
             set,
             remove: (key, cb) => {
-              for (const item of (Array.isArray(key) ? key : [key])) delete store[item];
+              const changes = {};
+              for (const item of (Array.isArray(key) ? key : [key])) {
+                changes[item] = { oldValue: store[item], newValue: undefined };
+                delete store[item];
+              }
+              for (const listener of [...storageListeners]) listener(changes, 'local');
               if (cb) cb();
               else return Promise.resolve();
+            }
+          },
+          onChanged: {
+            addListener: (listener) => storageListeners.push(listener),
+            removeListener: (listener) => {
+              const index = storageListeners.indexOf(listener);
+              if (index !== -1) storageListeners.splice(index, 1);
             }
           }
         },
         runtime: {
           sendMessage,
+          getURL: (path) => new URL(path, window.location.origin).href,
           lastError: undefined,
           onMessage: {
             addListener: (l) => listeners.push(l),
@@ -145,9 +164,24 @@
           localParams: { mode: 'brrrr', rehabBudget: 42000, arv: 355000, monthlyRent: 2450, sliderValue: 2450 }
         }
       ];
-      store.storedHouses = HOUSES;
+      // `?state=empty` makes the first-run site picker easy to review without changing
+      // the richer default fixture used for property-card iteration.
+      store.storedHouses = new URLSearchParams(window.location.search).get('state') === 'empty'
+        ? []
+        : HOUSES;
       store.undoLog = [];
       store.privacyConsentVersion = 1;
+      store.demoGuide = {
+        schemaVersion: 3,
+        enabled: true,
+        status: 'not-started',
+        entrySource: null,
+        activeSubjectKey: null,
+        completedStepIds: [],
+        manualRentPathChosen: false,
+        startedAt: null,
+        completedAt: null
+      };
     </script>
   </head>
   <body>

@@ -1,11 +1,11 @@
 import { describe, expect, it } from 'vitest';
 // @ts-expect-error -- plain JS module shipped as-is to the service worker, no types.
-import { houseKey, mergeEnrichmentIntoLatest, mergePageDetailsIntoLatest, applyLocalParams, stampRevision, addCompToHouse, removeCompFromHouse, compKey, applyUndoEntry, activeRentUnitGroup, mergeDuplicateHouseComps } from '../public/scripts/house-storage.js';
+import { houseKey, mergeEnrichmentIntoLatest, mergePageDetailsIntoLatest, hasSupplementalPageDetails, applyLocalParams, stampRevision, addCompToHouse, removeCompFromHouse, compKey, applyUndoEntry, activeRentUnitGroup, mergeDuplicateHouseComps } from '../public/scripts/house-storage.js';
 
 /**
  * These cover the write path that protects panel edits from asynchronous API
- * enrichment. enrichAndPersistHouse reads storage, fires tax/rent requests that can
- * take seconds, then writes. If it wrote back the snapshot it started with, anything
+ * enrichment. A future rent enrichment request can outlive the record it started from;
+ * if it wrote back that snapshot, anything
  * the user typed in the side panel meanwhile would be silently reverted.
  */
 
@@ -40,11 +40,11 @@ describe('houseKey', () => {
 });
 
 describe('mergeEnrichmentIntoLatest', () => {
-  it('applies the API fields to the matching house', () => {
+  it('applies non-tax API fields to the matching house', () => {
     const houses = [house()];
     const result = mergeEnrichmentIntoLatest(houses, 'redfin:30926649', enrichment())!;
 
-    expect(result.updatedHouse.apiTaxRate).toBe(1.81);
+    expect(result.updatedHouse.apiTaxRate).toBeUndefined();
     expect(result.updatedHouse.rentEstimate.mid).toBe(2250);
     expect(result.updatedHouse.rentError).toBeNull();
   });
@@ -75,12 +75,13 @@ describe('mergeEnrichmentIntoLatest', () => {
     expect(lp.vacancyRate).toBe(8);
   });
 
-  it('seeds the tax rate from the API only when the user has not set one', () => {
+  it('never seeds property tax from enrichment', () => {
     const houses = [house({
       localParams: { propertyTaxRate: null, sliderValue: 0, percentDown: null, interestRate: null, price: null, additionalCashInvestment: 0, vacancyRate: null, maintenanceRate: null, capExRate: null, managementRate: null, insuranceRate: null }
     })];
     const result = mergeEnrichmentIntoLatest(houses, 'redfin:30926649', enrichment())!;
-    expect(result.updatedHouse.localParams.propertyTaxRate).toBe(1.81);
+    expect(result.updatedHouse.localParams.propertyTaxRate).toBeNull();
+    expect(result.updatedHouse.apiTaxRate).toBeUndefined();
   });
 
   it('never overwrites a tax rate the user entered themselves', () => {
@@ -97,8 +98,8 @@ describe('mergeEnrichmentIntoLatest', () => {
       houses, 'redfin:30926649',
       enrichment({ apiTaxRate: null, taxError: 'Missing zip code' })
     )!;
-    expect(result.updatedHouse.localParams.propertyTaxRate).toBeUndefined();
-    expect(result.updatedHouse.taxError).toBe('Missing zip code');
+    expect(result.updatedHouse.localParams?.propertyTaxRate).toBeUndefined();
+    expect(result.updatedHouse.taxError).toBeUndefined();
   });
 
   // The user can delete a house while its enrichment request is still running.
@@ -140,12 +141,12 @@ describe('mergeEnrichmentIntoLatest', () => {
     expect(result.updatedHouses).toHaveLength(3);
     expect(result.updatedHouses[0].address).toBe('First');
     expect(result.updatedHouses[2].address).toBe('Third');
-    expect(result.updatedHouses[1].apiTaxRate).toBe(1.81);
+    expect(result.updatedHouses[1].apiTaxRate).toBeUndefined();
   });
 });
 
 describe('mergePageDetailsIntoLatest', () => {
-  it('adds canonical page facts and caps tax history', () => {
+  it('adds canonical page facts without importing property tax from enrichment', () => {
     const history = Array.from({ length: 14 }, (_, index) => ({
       year: 2026 - index, annualAmount: 1000 + index, assessedValue: 100000
     }));
@@ -156,9 +157,40 @@ describe('mergePageDetailsIntoLatest', () => {
 
     expect(result.updatedHouse.price).toBe('$440,000');
     expect(result.updatedHouse.hoa).toBe(125);
-    expect(result.updatedHouse.details.tax.annualAmount).toBe(5200);
-    expect(result.updatedHouse.details.tax.history).toHaveLength(10);
+    expect(result.updatedHouse.details.tax).toBeUndefined();
     expect(result.updatedHouse.details.enrichedAt).toBe(1234);
+    expect(result.enriched).toBe(true);
+  });
+
+  it('does not call an empty detail-page response enriched', () => {
+    const result = mergePageDetailsIntoLatest([house()], 'redfin:30926649', {
+      source: 'redfin', details: { listingStatus: 'active', extraFacts: [] }
+    }, 1234)!;
+
+    expect(result.enriched).toBe(false);
+    expect(result.updatedHouse.details.enrichedAt).toBeUndefined();
+    expect(hasSupplementalPageDetails(result.updatedHouse)).toBe(false);
+  });
+
+  it('keeps a previously completed property complete after a sparse refresh', () => {
+    const current = house({ details: { propertyType: 'Condo', enrichedAt: 1000 } });
+    const result = mergePageDetailsIntoLatest([current], 'redfin:30926649', {
+      source: 'redfin', details: { listingStatus: 'active' }
+    }, 1234)!;
+
+    expect(result.enriched).toBe(true);
+    expect(result.updatedHouse.details.propertyType).toBe('Condo');
+    expect(result.updatedHouse.details.enrichedAt).toBe(1234);
+  });
+
+  it('preserves existing captured tax evidence when later enrichment includes tax', () => {
+    const current = house({ details: { tax: { annualAmount: 4100, year: 2025 } } });
+    const result = mergePageDetailsIntoLatest([current], 'redfin:30926649', {
+      source: 'redfin', details: { tax: { annualAmount: 999, year: 2026 }, yearBuilt: 1925 }
+    }, 1234)!;
+
+    expect(result.updatedHouse.details.tax).toEqual({ annualAmount: 4100, year: 2025 });
+    expect(result.updatedHouse.details.yearBuilt).toBe(1925);
   });
 
   it('backfills missing coordinates from a tracked house detail page', () => {
@@ -204,7 +236,7 @@ describe('mergePageDetailsIntoLatest', () => {
     expect(result.updatedHouse.beds).toBe('3');
     expect(result.updatedHouse.details.propertyType).toBe('Condo');
     expect(result.updatedHouse.details.tax.annualAmount).toBe(3600);
-    expect(result.updatedHouse.details.tax.year).toBe(2026);
+    expect(result.updatedHouse.details.tax.year).toBe(2025);
   });
 
   it('returns null for an untracked house', () => {

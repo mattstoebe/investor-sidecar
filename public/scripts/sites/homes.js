@@ -293,18 +293,25 @@ var HomesAdapter = (function () {
   function homesListingDetails() {
     const extraFacts = homesFactPairs();
     const fact = (pattern) => extraFacts.find((entry) => pattern.test(entry.label))?.value ?? null;
-    const annualAmount = P.parseMoneyAmount(
-      fact(/^tax annual amount$/i) ?? fact(/est\.? annual taxes/i)
-    );
+    // Homes exposes these as two separately labelled facts. They are often equal,
+    // but keeping them separate prevents a paid MLS tax value from masquerading as
+    // the forward-looking amount used by the site's ownership-cost estimate.
+    const annualAmount = P.parseMoneyAmount(fact(/^tax annual amount$/i));
+    const estimatedAnnualAmount = P.parseMoneyAmount(fact(/est\.? annual taxes/i));
     const yearRaw = P.firstNumber(fact(/^tax year$/i));
     const year = yearRaw === null ? null : Number(yearRaw);
     const assessedValue = P.parseMoneyAmount(fact(/tax assessed|assessed value/i));
-    const tax = annualAmount === null && assessedValue === null ? null : {
+    const tax = annualAmount === null && estimatedAnnualAmount === null && assessedValue === null ? null : {
       annualAmount,
+      estimatedAnnualAmount,
       year: Number.isInteger(year) ? year : null,
       assessedValue,
       sourceKind: 'listing-reported',
       sourceLabel: 'Homes.com tax information',
+      annualSourceLabel: annualAmount !== null ? 'Homes.com reported tax amount' : null,
+      estimatedSourceLabel: estimatedAnnualAmount !== null
+        ? 'Homes.com estimated annual taxes'
+        : null,
       history: Number.isInteger(year)
         ? [{ year, annualAmount, assessedValue }]
         : []

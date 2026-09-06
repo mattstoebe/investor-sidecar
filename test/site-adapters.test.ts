@@ -301,6 +301,72 @@ describe('RedfinAdapter - detail page', () => {
   });
 });
 
+/**
+ * Redfin's current markup, captured live 2026-09-05 on
+ * /TX/Allen/1108-Arbor-Park-Dr-75013/home/31555290: the stats wrapper is now
+ * .HomeMainStatsV2 and the old .home-main-stats-variant is gone, while the
+ * data-rf-test-id stats and .KeyDetailsTable inside it are unchanged.
+ *
+ * The rename alone disabled the entire detail page. extractFromDetailPage bailed on the
+ * missing wrapper and returned null, so the page injected no Analyze button and -- the
+ * reported symptom -- never sent the enrichment message, leaving a saved house stuck on
+ * its card-only facts with the basic-details flag showing.
+ */
+describe('RedfinAdapter - detail page (HomeMainStatsV2 markup)', () => {
+  beforeEach(() => {
+    setLocation('https://www.redfin.com/TX/Allen/1108-Arbor-Park-Dr-75013/home/31555290');
+    document.body.innerHTML = `
+      <div class="MainHouseInfoPanel"></div>
+      <div class="bp-homeAddress"><span class="full-address">1108 Arbor Park Dr, Allen, TX 75013</span></div>
+      <div class="HomeMainStatsV2 addressBannerRevamp">
+        <div class="stat-block price-section" data-rf-test-id="abp-price">
+          <span class="statsValue">$804,774</span>
+        </div>
+        <div class="secondary-stats useSpacersAndBold">
+          <div data-rf-test-id="abp-beds"><span class="statsValue">5</span>bd</div>
+          <div data-rf-test-id="abp-baths">4 ba</div>
+          <div data-rf-test-id="abp-sqFt"><span class="statsValue">4,660</span>sq ft</div>
+        </div>
+      </div>
+      <div class="bp-HomeControls"><div class="bp-pill-container-variant"></div></div>
+      <div class="KeyDetailsTable">
+        <div class="keyDetails-row">
+          <span class="valueType">Property Type</span><span class="valueText">Single-family</span>
+        </div>
+        <div class="keyDetails-row">
+          <span class="valueType">Year Built</span><span class="valueText">2004</span>
+        </div>
+        <div class="keyDetails-row">
+          <span class="valueType">Lot Size</span><span class="valueText">8,712 sq ft</span>
+        </div>
+      </div>
+    `;
+  });
+
+  it('still recognises the detail page and its injection target', () => {
+    expect(RedfinAdapter.isDetailPage()).toBe(true);
+    expect(RedfinAdapter.detailInjectionTarget()).not.toBeNull();
+  });
+
+  it('extracts the listing instead of bailing on the renamed stats wrapper', () => {
+    expect(RedfinAdapter.extractFromDetailPage()).toMatchObject({
+      source: 'redfin',
+      address: '1108 Arbor Park Dr, Allen, TX 75013',
+      beds: '5',
+      baths: '4',
+      sqft: '4660',
+      propertyID: '31555290'
+    });
+  });
+
+  // What the panel's basic-details flag actually reads.
+  it('carries the supplemental facts that mark a house enriched', () => {
+    const details = RedfinAdapter.extractFromDetailPage()!.details!;
+    expect(details).toMatchObject({ propertyType: 'Single-family', yearBuilt: 2004, lotSizeSqft: 8712 });
+    expect(details.extraFacts as Array<{ label: string; value: string }>).toHaveLength(3);
+  });
+});
+
 describe('RedfinAdapter - Coming Soon listing (no action bar)', () => {
   beforeEach(() => {
     // Verified live: a Coming Soon listing renders a ListingStatusBannerSection and
@@ -1337,13 +1403,18 @@ describe('detail-page enrichment facts', () => {
       <span class="ListingSource--mlsId">#2556930</span>
       <span class="agent-basic-details--broker"> • Windermere RE Greenwood </span>
       <div class="BasicTable__row"><div class="year">2026</div><div class="propertyTax">$14,916 (+10.7%)</div><div class="landAdditions">$849,000 + $331,000</div><div class="assessment">$1,180,000</div></div>
-      <div class="BasicTable__row"><div class="year">2025</div><div class="propertyTax">$13,472</div><div class="landAdditions">$849,000 + $331,000</div><div class="assessment">$1,180,000</div></div>`;
+      <div class="BasicTable__row"><div class="year">2025</div><div class="propertyTax">$13,472</div><div class="landAdditions">$849,000 + $331,000</div><div class="assessment">$1,180,000</div></div>
+      <div data-rf-test-id="MortgageCalculator"><div>Property taxes $1,243</div></div>`;
 
     const details = RedfinAdapter.extractFromDetailPage()!.details!;
     expect(details).toMatchObject({
       propertyType: 'Single Family Residential', yearBuilt: 1948, lotSizeSqft: 7200,
       mlsId: '2556930', brokerage: 'Windermere RE Greenwood',
-      tax: { annualAmount: 14916, year: 2026, assessedValue: 1180000, landValue: 849000, improvementValue: 331000 }
+      tax: {
+        annualAmount: 14916, year: 2026, assessedValue: 1180000,
+        landValue: 849000, improvementValue: 331000, estimatedMonthlyAmount: 1243,
+        annualSourceLabel: 'Redfin tax history', estimatedSourceLabel: 'Redfin payment estimate'
+      }
     });
     expect(details.tax.history).toHaveLength(2);
   });
@@ -1367,7 +1438,9 @@ describe('detail-page enrichment facts', () => {
     const tax = ZillowAdapter.extractFromDetailPage()!.details!.tax;
     expect(tax).toMatchObject({
       annualAmount: 1582, year: 2023, assessedValue: 43010,
-      estimatedMonthlyAmount: 508, sourceKind: 'public-history'
+      estimatedMonthlyAmount: 508, sourceKind: 'public-history',
+      annualSourceLabel: 'Zillow public tax history',
+      estimatedSourceLabel: 'Zillow payment estimate'
     });
     expect(tax.history).toHaveLength(2);
   });

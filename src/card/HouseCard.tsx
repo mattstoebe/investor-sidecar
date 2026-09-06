@@ -1,14 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { parseMoney } from '../analysis';
 import type { DownPaymentMode, OperatingBreakdown } from '../analysis';
-import BoundedTooltip from '../BoundedTooltip';
 import { DropdownArrow, ReadOnlyRowValue, StatChip, useNumericTextBuffer } from '../fields';
 import { displayPrice, EM_DASH, formatMoney, formatPercent } from '../format';
+import { enrichmentTabRequest, hasSupplementalListingDetails } from '../enrichment';
 import { houseKey } from '../keys';
+import { migrateTaxValueSource, paidTaxHistoryOptions, resolvePropertyTax } from '../listing-tax';
 import { resolveCardMetrics } from '../metrics';
 import type { MetricKey, StatTone } from '../metrics';
 import { missingRequirement, MODES, resolveMode } from '../modes';
 import type { ModeOverrides, SectionDef } from '../modes';
+import type { PropertyTaxBaseline } from '../property-tax-baselines';
 import RentRangeControl from '../RentRangeControl';
 import { evidenceRangeBounds, migrateRentValueSource, resolveRentValue } from '../rent-values';
 import type { RentValueSource } from '../rent-values';
@@ -17,7 +19,8 @@ import { SITE_NAMES } from '../site-labels';
 import { grossUnitRent, validateUnitMix } from '../unit-rents';
 import type { UnitRentConfig } from '../unit-rents';
 import { useHouseParams } from '../useHouseParams';
-import type { Comp, GlobalParameters, House, ModeId, ParamKey, RentEstimate } from '../types';
+import type { Comp, GlobalParameters, House, ModeId, ParamKey, RentEstimate, TaxValueSource } from '../types';
+import type { DemoCardTarget } from '../demo-guide';
 import { mergeDuplicateComps, samePhysicalComp } from '../../public/scripts/comp-dedupe.js';
 import { CompSearchLinks, CompSummary } from './CompControls';
 import type { CompSearchSource } from './CompControls';
@@ -46,19 +49,26 @@ const PROMPT_FOR_MISSING: Record<string, string> = {
   monthlyRent: 'Enter expected rent below to see returns',
   arv: 'Enter an after-repair value below to see the numbers'
 };
-export default function HouseCard({ house, globalParams, onRemoved, onModeChanged, onShowOnMap, onMapHighlight, mapVisible, highlighted }: {
+export default function HouseCard({ house, globalParams, taxBaseline = null, onRemoved, onModeChanged, onShowOnMap, onMapHighlight, onExport, mapVisible, highlighted, compTargeted, demoTarget = null, demoSectionRequest = null, onSectionChanged }: {
   house: House,
   globalParams: GlobalParameters,
+  taxBaseline?: PropertyTaxBaseline | null,
   onRemoved?: (address: string) => void,
   onModeChanged?: (label: string) => void,
   onShowOnMap?: (house: House) => void,
   onMapHighlight?: (key: string | null) => void,
+  onExport?: (house: House) => Promise<void>,
   mapVisible?: boolean,
-  highlighted?: boolean
+  highlighted?: boolean,
+  compTargeted?: boolean,
+  demoTarget?: DemoCardTarget | null,
+  demoSectionRequest?: { id: number; section: string } | null,
+  onSectionChanged?: (section: string | null) => void
 }) {
   const cardRef = useRef<HTMLDivElement>(null);
+  const appliedDemoRequest = useRef(0);
   const mapLocationAvailable = houseHasMapCoordinates(house);
-  const enrichmentComplete = Boolean(house.details?.enrichedAt && mapLocationAvailable);
+  const listingDetailsComplete = hasSupplementalListingDetails(house);
   useEffect(() => {
     if (highlighted) cardRef.current?.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }, [highlighted]);
@@ -69,6 +79,8 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
   const [unitRent, setUnitRent] = useState<UnitRentConfig | null>(house.localParams?.unitRent ?? null);
   const [editingUnitMix, setEditingUnitMix] = useState(false);
   const [metricEditorOpen, setMetricEditorOpen] = useState(false);
+  const [actionsMenuOpen, setActionsMenuOpen] = useState(false);
+  const [exportState, setExportState] = useState<'idle' | 'exporting' | 'error'>('idle');
   const [localCardMetrics, setLocalCardMetrics] = useState<Partial<Record<ModeId, MetricKey[]>>>(
     house.localParams?.cardMetrics ?? {}
   );
@@ -82,9 +94,57 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
   const [rentValueSource, setRentValueSource] = useState<RentValueSource>(() =>
     migrateRentValueSource(house.localParams?.sliderValue, house.localParams?.rentValueSource)
   );
+  const [taxValueSource, setTaxValueSource] = useState<TaxValueSource>(() =>
+    migrateTaxValueSource(
+      house.localParams?.taxValueSource,
+      house.localParams?.propertyTaxRate,
+      house.apiTaxRate,
+      taxBaseline
+    )
+  );
+  const [zipTaxRate, setZipTaxRate] = useState<number | null>(house.localParams?.zipTaxRate ?? null);
+  const [taxHistoryYear, setTaxHistoryYear] = useState<number | null>(
+    house.localParams?.taxHistoryYear ?? null
+  );
   const rentValueSourceRef = useRef(rentValueSource);
   const rentValueSourcePersistedRef = useRef(house.localParams?.rentValueSource !== undefined);
   const adoptedUnitRentRev = useRef(house.rev ?? 0);
+
+  useEffect(() => {
+    if (!demoSectionRequest || demoSectionRequest.id === appliedDemoRequest.current) return;
+    if (!MODES[resolveMode(house.localParams?.mode ?? null, globalParams.mode).value]
+      .sections.some((section) => section.id === demoSectionRequest.section)) return;
+    appliedDemoRequest.current = demoSectionRequest.id;
+    setExpanded(true);
+    setOpenSection(demoSectionRequest.section);
+    onSectionChanged?.(demoSectionRequest.section);
+    window.setTimeout(() => {
+      const target = cardRef.current?.querySelector<HTMLElement>(
+        `[data-demo-section="${demoSectionRequest.section}"]`
+      );
+      target?.focus({ preventScroll: true });
+      (target ?? cardRef.current)?.scrollIntoView({
+        behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+        block: 'center'
+      });
+    }, 0);
+  }, [demoSectionRequest, globalParams.mode, house.localParams?.mode, onSectionChanged]);
+
+  useEffect(() => {
+    if (!actionsMenuOpen) return;
+    const closeOnOutsideClick = (event: MouseEvent) => {
+      if (!cardRef.current?.contains(event.target as Node)) setActionsMenuOpen(false);
+    };
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setActionsMenuOpen(false);
+    };
+    document.addEventListener('mousedown', closeOnOutsideClick);
+    document.addEventListener('keydown', closeOnEscape);
+    return () => {
+      document.removeEventListener('mousedown', closeOnOutsideClick);
+      document.removeEventListener('keydown', closeOnEscape);
+    };
+  }, [actionsMenuOpen]);
 
   const { params, setParam, setParamLocally, setExtraLocalParam, commit } = useHouseParams(house);
   const at = (key: ParamKey) => params[key] ?? null;
@@ -129,6 +189,19 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
   }, [house.rev, house.localParams?.rentValueSource, house.localParams?.sliderValue]);
 
   useEffect(() => {
+    setTaxValueSource(migrateTaxValueSource(
+      house.localParams?.taxValueSource,
+      house.localParams?.propertyTaxRate,
+      house.apiTaxRate,
+      taxBaseline
+    ));
+    setZipTaxRate(house.localParams?.zipTaxRate ?? null);
+    setTaxHistoryYear(house.localParams?.taxHistoryYear ?? null);
+  }, [house.rev, house.apiTaxRate, house.localParams?.taxValueSource,
+    house.localParams?.taxHistoryYear, house.localParams?.propertyTaxRate,
+    house.localParams?.zipTaxRate, taxBaseline]);
+
+  useEffect(() => {
     setLocalCardMetrics(house.localParams?.cardMetrics ?? {});
   }, [house.rev, house.localParams?.cardMetrics]);
 
@@ -159,12 +232,31 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
 
   const mode = resolveMode(house.localParams?.mode ?? null, globalParams.mode).value;
 
+  const taxHistoryOptions = useMemo(
+    () => paidTaxHistoryOptions(house.details?.tax),
+    [house.details?.tax]
+  );
+  const taxResolution = useMemo(() => resolvePropertyTax({
+    tax: house.details?.tax,
+    price: localPrice ?? parseMoney(house.price) ?? 0,
+    localRate: params.propertyTaxRate ?? null,
+    apiRate: house.apiTaxRate,
+    globalRate: globalParams.propertyTaxRate,
+    selection: taxValueSource,
+    historyYear: taxHistoryYear,
+    zipBaseline: taxBaseline,
+    zipRateOverride: zipTaxRate
+  }), [house.details?.tax, house.price, house.apiTaxRate, localPrice, params.propertyTaxRate,
+    globalParams.propertyTaxRate, taxValueSource, taxHistoryYear, taxBaseline, zipTaxRate]);
+
   const overrides = useMemo<ModeOverrides>(() => ({
     ...params,
+    propertyTaxRate: taxResolution.usesRate ? taxResolution.rate : null,
     monthlyRent: sliderValue,
     downPaymentMode: localDownPaymentMode,
     downPaymentDollars: localDownPaymentDollars
-  }), [params, sliderValue, localDownPaymentMode, localDownPaymentDollars]);
+  }), [params, sliderValue, localDownPaymentMode, localDownPaymentDollars,
+    taxResolution.usesRate, taxResolution.rate]);
 
   const result = useMemo(
     () => MODES[mode].analyze({
@@ -172,13 +264,45 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
         price: house.price,
         hoa: house.hoa,
         sqft: house.sqft,
-        annualPropertyTax: house.details?.tax?.annualAmount ?? null
+        annualPropertyTax: taxResolution.usesRate ? null : taxResolution.annualAmount
       },
       overrides,
       globals: globalParams
     }),
-    [house.price, house.hoa, house.sqft, house.details?.tax?.annualAmount, overrides, globalParams, mode]
+    [house.price, house.hoa, house.sqft, overrides, globalParams, mode, taxResolution]
   );
+
+  const changeTaxValueSource = (next: TaxValueSource) => {
+    setTaxValueSource(next);
+    setExtraLocalParam('taxValueSource', next);
+    if (next === 'history' && taxHistoryYear === null) {
+      const latestYear = taxHistoryOptions[0]?.year ?? null;
+      setTaxHistoryYear(latestYear);
+      setExtraLocalParam('taxHistoryYear', latestYear);
+    }
+    void commit();
+  };
+
+  const changeTaxHistoryYear = (year: number) => {
+    setTaxHistoryYear(year);
+    setExtraLocalParam('taxValueSource', 'history');
+    setExtraLocalParam('taxHistoryYear', year);
+    void commit();
+  };
+
+  const changePropertyTaxRate = (value: number | null) => {
+    if (taxValueSource === 'zip') {
+      setZipTaxRate(value);
+      setExtraLocalParam('zipTaxRate', value);
+      setExtraLocalParam('taxValueSource', 'zip');
+      return;
+    }
+    setParam('propertyTaxRate', value);
+    if (taxValueSource !== 'rate') {
+      setTaxValueSource('rate');
+      setExtraLocalParam('taxValueSource', 'rate');
+    }
+  };
 
   const analysis = result.ok ? result.analysis.detail : null;
   const rental = result.ok && result.analysis.mode === 'rental' ? result.analysis.detail : null;
@@ -526,7 +650,17 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
     if (section.detail === 'rentChart') return renderRentSection();
     if (section.detail === 'expenseWaterfall') {
       return <ExpensesSection operating={operating} financing={financing} analysisReason={analysisReason}
-        globalParams={globalParams} valueAt={at} setParam={setParam} commit={commit} />;
+        globalParams={globalParams} valueAt={at} setParam={setParam} commit={commit}
+        taxResolution={taxResolution} taxValueSource={taxValueSource}
+        taxBaseline={taxBaseline} taxRateValue={taxValueSource === 'zip'
+          ? taxResolution.rate : at('propertyTaxRate')}
+        taxRateIsOverridden={taxValueSource === 'zip'
+          ? zipTaxRate !== null : at('propertyTaxRate') !== null}
+        taxHistoryOptions={taxHistoryOptions} taxHistoryYear={taxResolution.historyYear}
+        onTaxValueSourceChange={changeTaxValueSource}
+        onTaxHistoryYearChange={changeTaxHistoryYear}
+        onPropertyTaxRateChange={changePropertyTaxRate}
+        demoHighlighted={demoTarget === 'analysis-issue'} />;
     }
     if (section.id === 'purchase') {
       const purchaseFinancing = analysis ? {
@@ -551,7 +685,7 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
       <div className="pt-2 border-t border-gray-200 dark:border-gray-700">
         <div className="flex items-center justify-between gap-2">
           <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Sale comps</span>
-          <CompSearchLinks kind="sold" subjectSource={house.source ?? 'redfin'} onStart={(source) => findCompsForHouse('sold', source)} />
+          <CompSearchLinks kind="sold" onStart={(source) => findCompsForHouse('sold', source)} />
         </div>
         {soldComps.length > 0 && (
           <RentRangeControl value={Number(at('arv')) || null} comps={soldComps} bounds={soldBounds}
@@ -584,8 +718,57 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
       rentValueSource={rentValueSource}
       rentComps={rentComps}
       setPropertyRent={(amount, commitNow = false) => setPropertyRent(amount, 'manual', commitNow)}
+      demoHighlighted={demoTarget === 'rent-comps'}
+      demoUnitGroupId={unitRentEnabled ? unitRent?.groups[0]?.id ?? null : null}
     />
   );
+
+  const toggleSection = (sectionId: string) => {
+    setOpenSection((current) => {
+      const next = current === sectionId ? null : sectionId;
+      onSectionChanged?.(next);
+      return next;
+    });
+  };
+
+  const analysisIssueText = analysisReason?.toLowerCase() ?? '';
+  const analysisIssueSection = analysisIssueText.includes('tax')
+    ? 'expenses'
+    : analysisIssueText.includes('rent')
+      ? 'rent'
+      : 'purchase';
+
+  const openListingForDetails = () => {
+    const request = enrichmentTabRequest(house.url, house.source, house.propertyID);
+    if (request) {
+      chrome.runtime.sendMessage(request, () => { void chrome.runtime.lastError; });
+    } else {
+      window.open(house.url, '_blank');
+    }
+  };
+
+  const removeHouse = () => {
+    chrome.runtime.sendMessage({
+      action: 'removeHouse',
+      propertyID: house.propertyID,
+      source: house.source,
+      address: house.address
+    });
+    setActionsMenuOpen(false);
+    onRemoved?.(house.address);
+  };
+
+  const exportProperty = async () => {
+    if (!onExport || exportState === 'exporting') return;
+    setExportState('exporting');
+    try {
+      await onExport(house);
+      setExportState('idle');
+    } catch (error) {
+      console.error('Property export failed:', error);
+      setExportState('error');
+    }
+  };
 
   // A house you added is always visible. If the numbers can't be computed we say why,
   // rather than rendering nothing and leaving you to guess.
@@ -594,6 +777,7 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
       ref={cardRef}
       data-testid="house-card"
       data-property-id={house.propertyID}
+      data-comp-targeted={compTargeted ? 'true' : undefined}
       onMouseEnter={() => onMapHighlight?.(houseKey(house))}
       onMouseLeave={() => onMapHighlight?.(null)}
       onFocusCapture={() => onMapHighlight?.(houseKey(house))}
@@ -601,18 +785,24 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
         if (!event.currentTarget.contains(event.relatedTarget as Node | null)) onMapHighlight?.(null);
       }}
       className={`bg-gray-50 dark:bg-gray-800 p-4 rounded-lg mb-4 text-gray-700 dark:text-gray-300 shadow-sm border transition-colors ${
-        highlighted ? 'border-purple-500 ring-2 ring-purple-400' : 'border-gray-200 dark:border-gray-700'
+        compTargeted
+          ? 'border-[#1E1B4B] ring-2 ring-[#1E1B4B] ring-offset-2 dark:ring-offset-gray-900'
+          : highlighted
+            ? 'border-purple-500 ring-2 ring-purple-400'
+          : 'border-gray-200 dark:border-gray-700'
       }`}
     >
-      <div className="flex w-full items-center gap-1">
+      <div className="relative flex w-full items-center gap-1">
         <button
           type="button"
           data-testid="toggle-house-card"
           aria-expanded={expanded}
           className="flex min-w-0 flex-1 items-center gap-2 text-left"
           onClick={() => {
+            setActionsMenuOpen(false);
             setExpanded((isExpanded) => !isExpanded);
             setOpenSection(null);
+            onSectionChanged?.(null);
           }}
         >
           <span
@@ -625,110 +815,141 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
             {house.address || 'Address unavailable'}
           </span>
         </button>
-        <BoundedTooltip
-          disabled={mapLocationAvailable}
-          label="Location unavailable"
-          testId="map-location-tooltip"
-          content={<>Location unavailable. Try <strong>Enrich</strong> to capture it from {SITE_NAMES[house.source ?? 'redfin']}.</>}
-        >
+        {listingDetailsComplete && (
           <button
             type="button"
-            aria-label={!mapLocationAvailable
-              ? `Location unavailable for ${house.address || 'house'}; enrich from ${SITE_NAMES[house.source ?? 'redfin']} to add coordinates`
-              : mapVisible
+            aria-label={`Open listing on ${SITE_NAMES[house.source ?? 'redfin']}`}
+            title={`Open on ${SITE_NAMES[house.source ?? 'redfin']}`}
+            className="rounded p-1.5 text-blue-500 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-950"
+            onClick={() => window.open(house.url, '_blank')}
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
+            </svg>
+          </button>
+        )}
+        {mapLocationAvailable && (
+          <button
+            type="button"
+            aria-label={mapVisible
               ? `Hide ${house.address || 'house'} from map`
               : `Show ${house.address || 'house'} on map`}
-            aria-pressed={mapLocationAvailable && mapVisible}
-            aria-disabled={!mapLocationAvailable}
-            title={mapLocationAvailable ? (mapVisible ? 'Hide from map' : 'Show on map') : undefined}
+            aria-pressed={Boolean(mapVisible)}
+            title={mapVisible ? 'Hide from map' : 'Show on map'}
             className={`rounded p-1.5 transition-colors ${
-              !mapLocationAvailable
-                ? 'cursor-not-allowed bg-red-50 text-red-600 ring-1 ring-red-200 dark:bg-red-950 dark:text-red-400 dark:ring-red-800'
-                : mapVisible
+              mapVisible
                 ? 'bg-pink-100 text-pink-600 ring-1 ring-pink-300 dark:bg-pink-950 dark:text-pink-300 dark:ring-pink-700'
                 : 'text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:text-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-300'
             }`}
-            onClick={() => {
-              if (mapLocationAvailable) onShowOnMap?.(house);
-            }}
+            onClick={() => onShowOnMap?.(house)}
           >
             <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
               <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 6.75 3 3v13.5l6 3.75 6-3.75 6 3.75V6.75L15 3 9 6.75Zm0 0v13.5M15 3v13.5" />
             </svg>
           </button>
-        </BoundedTooltip>
-        <BoundedTooltip
-          label={enrichmentComplete ? 'Enriched' : 'Enrich'}
-          content={enrichmentComplete ? 'Enriched' : 'Enrich'}
-          testId="enrichment-tooltip"
+        )}
+        <button
+          type="button"
+          aria-label="More property actions"
+          aria-haspopup="menu"
+          aria-expanded={actionsMenuOpen}
+          title="More property actions"
+          className="rounded p-1.5 text-gray-400 hover:bg-gray-100 hover:text-gray-700 dark:text-gray-500 dark:hover:bg-gray-700 dark:hover:text-gray-200"
+          onClick={() => setActionsMenuOpen((open) => !open)}
         >
-          {enrichmentComplete ? (
-            <span
-              role="status"
-              tabIndex={0}
-              aria-label={`Enriched ${house.address || 'house'}`}
-              className="rounded p-1.5 text-emerald-600 focus:outline-none focus-visible:ring-1 focus-visible:ring-emerald-500 dark:text-emerald-400"
-            >
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="m5 12 4 4L19 6" />
-              </svg>
-            </span>
-          ) : (
+          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M5 12h.01M12 12h.01M19 12h.01" />
+          </svg>
+        </button>
+        {actionsMenuOpen && (
+          <div
+            role="menu"
+            className="absolute right-7 top-9 z-20 w-52 rounded-md border border-gray-200 bg-white p-1 text-left shadow-lg dark:border-gray-600 dark:bg-gray-800"
+          >
             <button
               type="button"
-              aria-label={`Enrich ${house.address || 'house'} from ${SITE_NAMES[house.source ?? 'redfin']}`}
-              className="rounded p-1.5 text-violet-500 transition-colors hover:bg-violet-50 hover:text-violet-600 dark:hover:bg-violet-950"
-              onClick={() => window.open(house.url, '_blank')}
+              role="menuitem"
+              className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-xs text-gray-700 hover:bg-gray-100 dark:text-gray-200 dark:hover:bg-gray-700"
+              onClick={() => {
+                setActionsMenuOpen(false);
+                openListingForDetails();
+              }}
             >
               <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="m12 3 1.15 3.35L16.5 7.5l-3.35 1.15L12 12l-1.15-3.35L7.5 7.5l3.35-1.15L12 3Zm6 9 .8 2.2L21 15l-2.2.8L18 18l-.8-2.2L15 15l2.2-.8L18 12ZM6.5 13l1.05 2.95L10.5 17l-2.95 1.05L6.5 21l-1.05-2.95L2.5 17l2.95-1.05L6.5 13Z" />
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v6h6M20 20v-6h-6M5.1 15a8 8 0 0 0 13.2 2M18.9 9A8 8 0 0 0 5.7 7" />
               </svg>
+              Refresh listing details
             </button>
-          )}
-        </BoundedTooltip>
-        <button
-          type="button"
-          aria-label={`Open listing on ${SITE_NAMES[house.source ?? 'redfin']}`}
-          title={`Open on ${SITE_NAMES[house.source ?? 'redfin']}`}
-          className="rounded p-1.5 text-blue-500 hover:bg-blue-50 hover:text-blue-600 dark:hover:bg-blue-950"
-          onClick={() => window.open(house.url, '_blank')}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M10 6H6a2 2 0 00-2 2v10a2 2 0 002 2h10a2 2 0 002-2v-4M14 4h6m0 0v6m0-6L10 14" />
-          </svg>
-        </button>
-        <button
-          type="button"
-          aria-label="Remove house"
-          title="Remove house"
-          className="rounded p-1.5 text-red-500 hover:bg-red-50 hover:text-red-600 dark:hover:bg-red-950"
-          onClick={() => {
-            chrome.runtime.sendMessage({
-              action: "removeHouse",
-              propertyID: house.propertyID,
-              source: house.source,
-              address: house.address
-            });
-            onRemoved?.(house.address);
-          }}
-        >
-          <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d="M6 18 18 6M6 6l12 12" />
-          </svg>
-        </button>
+            {analysis !== null && missing === null && onExport && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="export-property"
+                disabled={exportState === 'exporting'}
+                className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-xs text-gray-700 hover:bg-gray-100 disabled:cursor-not-allowed disabled:opacity-60 dark:text-gray-200 dark:hover:bg-gray-700"
+                onClick={() => {
+                  setActionsMenuOpen(false);
+                  void exportProperty();
+                }}
+              >
+                <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v12m0 0 4-4m-4 4-4-4M5 21h14a2 2 0 0 0 2-2v-3M3 16v3a2 2 0 0 0 2 2" />
+                </svg>
+                {exportState === 'exporting' ? 'Exporting…' : 'Export to Excel'}
+              </button>
+            )}
+            <div className="my-1 border-t border-gray-100 dark:border-gray-700" />
+            <button
+              type="button"
+              role="menuitem"
+              className="flex w-full items-center gap-2 rounded px-2.5 py-2 text-xs text-red-600 hover:bg-red-50 dark:text-red-400 dark:hover:bg-red-950"
+              onClick={removeHouse}
+            >
+              <svg xmlns="http://www.w3.org/2000/svg" className="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M3 6h18M8 6V4h8v2m3 0-1 14H6L5 6m5 5v5m4-5v5" />
+              </svg>
+              Remove property
+            </button>
+          </div>
+        )}
         <button
           type="button"
           aria-label={expanded ? 'Collapse house details' : 'Expand house details'}
           aria-expanded={expanded}
           className="rounded p-1 text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700"
           onClick={() => {
+            setActionsMenuOpen(false);
             setExpanded((isExpanded) => !isExpanded);
             setOpenSection(null);
+            onSectionChanged?.(null);
           }}
         >
           <DropdownArrow isOpen={expanded} />
         </button>
       </div>
+
+      {!listingDetailsComplete && (
+        <div
+          data-testid="basic-listing-details"
+          className={`mt-2 flex items-center justify-between gap-2 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs dark:border-amber-800 dark:bg-amber-950 ${
+            demoTarget === 'listing-details'
+              ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800'
+              : ''
+          }`}
+        >
+          <span className="text-amber-800 dark:text-amber-200">Basic details</span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1 font-medium text-blue-700 hover:underline dark:text-blue-300"
+            onClick={openListingForDetails}
+          >
+            Open {SITE_NAMES[house.source ?? 'redfin']} listing to complete
+            <svg xmlns="http://www.w3.org/2000/svg" className="h-3.5 w-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M14 5h5v5m0-5-9 9M17 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5" />
+            </svg>
+          </button>
+        </div>
+      )}
 
       {expanded && (<>
       <div className="pt-3">
@@ -747,12 +968,16 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
             </div>
           )}
 
-          <ModePicker
-            house={house}
-            globalParams={globalParams}
-            overrides={overrides}
-            onPick={pickMode}
-          />
+          <div className={demoTarget === 'mode'
+            ? 'rounded-md ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800'
+            : undefined}>
+            <ModePicker
+              house={house}
+              globalParams={globalParams}
+              overrides={overrides}
+              onPick={pickMode}
+            />
+          </div>
 
           {/*
             One line, three metrics, chosen once in the panel. Without rent there are no
@@ -768,7 +993,7 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
           {analysis === null ? (
             <div
               data-testid="analysis-error"
-              className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200 text-left"
+              className="rounded border border-amber-300 bg-amber-50 px-3 py-2 text-left text-sm text-amber-800 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-200"
             >
               {analysisReason}
             </div>
@@ -780,7 +1005,8 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
             /* Equal thirds rather than justify-between: the strip is always exactly
                CARD_METRIC_COUNT chips, and fixed columns keep them aligned down the board
                instead of shifting with each card's value widths. */
-            <div data-testid="verdict-strip" className="grid grid-cols-3 gap-2">
+            <div data-testid="verdict-strip" className={`grid grid-cols-3 gap-2 rounded ${demoTarget === 'metrics'
+              ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800' : ''}`}>
               {metricDefs.map((metric) => (
                 <StatChip
                   key={metric.key}
@@ -795,12 +1021,12 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
               ))}
             </div>
           )}
-          <div className="mt-1.5 flex justify-end">
+          <div className="mt-1.5 flex items-center justify-end">
             <button
               type="button"
               data-testid="toggle-card-metrics"
               aria-expanded={metricEditorOpen}
-              className={`text-[11px] hover:underline ${hasCustomCardMetrics
+              className={`ml-auto text-[11px] hover:underline ${hasCustomCardMetrics
                 ? 'font-medium text-violet-600 dark:text-violet-400'
                 : 'text-gray-400 dark:text-gray-500'}`}
               onClick={() => setMetricEditorOpen((open) => !open)}
@@ -808,6 +1034,11 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
               {hasCustomCardMetrics ? 'Custom metrics' : 'Card metrics'}
             </button>
           </div>
+          {exportState === 'error' && (
+            <p role="alert" className="text-xs text-red-600 dark:text-red-400">
+              Export failed. Please try again.
+            </p>
+          )}
           {metricEditorOpen && (
             <div data-testid="card-metric-editor" className="mt-2 rounded-md border border-gray-200 bg-gray-50 p-2.5 text-left dark:border-gray-700 dark:bg-gray-800">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -860,7 +1091,14 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
           */}
           <div className="space-y-1.5">
             {MODES[mode].sections.map((section) => (
-              <div key={section.id} className="flex items-center gap-2">
+              <div key={section.id} className={`flex items-center gap-2 rounded px-1 -mx-1 ${
+                (demoTarget === 'rent' && section.id === 'rent')
+                || (demoTarget === 'assumptions' && (section.id === 'purchase' || section.id === 'expenses'))
+                || (demoTarget === 'analysis-issue' && section.id === analysisIssueSection)
+                  ? openSection !== section.id
+                    ? 'ring-2 ring-indigo-500 ring-offset-1 dark:ring-offset-gray-800'
+                    : ''
+                  : ''}`}>
                 <span className="text-xs text-gray-500 dark:text-gray-400 font-medium w-20 shrink-0">{section.label}</span>
                 {/* Rent is the one summary that is also an input -- it is the number people
                     change most, and burying it one click down was the old card's worst tax. */}
@@ -883,9 +1121,10 @@ export default function HouseCard({ house, globalParams, onRemoved, onModeChange
                 <button
                   type="button"
                   data-testid={TOGGLE_TEST_IDS[section.id] ?? `toggle-${section.id}`}
+                  data-demo-section={section.id}
                   aria-label={`${section.label} details`}
                   className="text-gray-600 dark:text-gray-300 rounded transition-colors shrink-0"
-                  onClick={() => setOpenSection(openSection === section.id ? null : section.id)}
+                  onClick={() => toggleSection(section.id)}
                 >
                   <DropdownArrow isOpen={openSection === section.id} />
                 </button>

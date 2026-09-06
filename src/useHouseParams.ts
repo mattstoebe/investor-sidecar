@@ -32,9 +32,7 @@ export function readLocalParams(house: House): LocalParams {
     }
   }
 
-  if (params.propertyTaxRate === undefined || params.propertyTaxRate === null) {
-    params.propertyTaxRate = local.propertyTaxRate ?? house.apiTaxRate ?? null;
-  }
+  if (params.propertyTaxRate === undefined) params.propertyTaxRate = local.propertyTaxRate ?? null;
 
   return params;
 }

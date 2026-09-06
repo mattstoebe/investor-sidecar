@@ -1,4 +1,4 @@
-import { analyzeHouse } from './analysis';
+import { analyzeHouse, parseMoney } from './analysis';
 import type { DownPaymentMode, RentalAnalysis } from './analysis';
 import { RENTAL_METRICS } from './metrics';
 import { analyzeFlip, FLIP_METRICS } from './flip';
@@ -7,7 +7,10 @@ import { analyzeBrrrr, BRRRR_METRICS } from './brrrr';
 import type { BrrrrAnalysis } from './brrrr';
 import type { ErasedMetricDef, MetricKey } from './metrics';
 import type { GlobalParameters, House, ModeId, ParamKey } from './types';
+import type { PropertyTaxBaseline } from './property-tax-baselines';
 import { grossUnitRent } from './unit-rents';
+import { resolvePropertyTax } from './listing-tax';
+import { PARAM_KEYS } from './params';
 
 export type { ModeId } from './types';
 
@@ -118,6 +121,12 @@ const FLIP: CalculatorMode = {
       params: ['price', 'percentDown', 'interestRate', 'additionalCashInvestment']
     },
     { id: 'rehab', label: 'Rehab', params: ['rehabBudget', 'holdMonths'] },
+    {
+      id: 'expenses',
+      label: 'Expenses',
+      params: ['propertyTaxRate', 'insuranceRate'],
+      detail: 'expenseWaterfall'
+    },
     { id: 'resale', label: 'Resale', params: ['arv', 'sellingCostRate', 'maoRulePercent'] }
   ],
   requires: ['arv'],
@@ -228,45 +237,51 @@ export function missingRequirement(mode: ModeId, overrides: ModeOverrides): keyo
 }
 
 export function analyzeStoredHouse(
-  house: Pick<House, 'price' | 'hoa' | 'localParams' | 'details'> & { sqft?: string | null },
-  globals: GlobalParameters
+  house: Pick<House, 'price' | 'hoa' | 'localParams' | 'details' | 'apiTaxRate'> & { sqft?: string | null },
+  globals: GlobalParameters,
+  taxBaseline: PropertyTaxBaseline | null = null
 ): AnalysisResult {
   const mode = resolveMode(house.localParams?.mode ?? null, globals.mode).value;
+  const overrides = storedOverrides(house);
+  const tax = resolvePropertyTax({
+    tax: house.details?.tax,
+    price: overrides.price ?? parseMoney(house.price) ?? 0,
+    localRate: house.localParams?.propertyTaxRate,
+    apiRate: house.apiTaxRate,
+    globalRate: globals.propertyTaxRate,
+    selection: house.localParams?.taxValueSource,
+    historyYear: house.localParams?.taxHistoryYear,
+    zipBaseline: taxBaseline,
+    zipRateOverride: house.localParams?.zipTaxRate
+  });
+  if (tax.source === 'underwriting-baseline') overrides.propertyTaxRate = tax.rate;
+  else if (!tax.usesRate) overrides.propertyTaxRate = null;
   return MODES[mode].analyze({
     house: {
       price: house.price,
       hoa: house.hoa,
       sqft: house.sqft,
-      annualPropertyTax: house.details?.tax?.annualAmount ?? null
+      annualPropertyTax: tax.usesRate ? null : tax.annualAmount
     },
-    overrides: storedOverrides(house),
+    overrides,
     globals
   });
 }
 
 export function storedOverrides(house: Pick<House, 'localParams'>): ModeOverrides {
   const local = house.localParams;
+  const stored = local as Partial<Record<ParamKey, number | null>> | undefined;
+  const overrides: ModeOverrides = {};
+  for (const key of PARAM_KEYS) {
+    if (key !== 'monthlyRent') overrides[key] = stored?.[key] ?? null;
+  }
   return {
-    price: local?.price ?? null,
-    percentDown: local?.percentDown ?? null,
+    ...overrides,
     downPaymentMode: local?.downPaymentMode
       ?? (typeof local?.percentDown === 'number' ? 'percent' : null),
     downPaymentDollars: local?.downPaymentDollars ?? null,
-    interestRate: local?.interestRate ?? null,
-    propertyTaxRate: local?.propertyTaxRate ?? null,
-    additionalCashInvestment: local?.additionalCashInvestment ?? null,
     monthlyRent: local?.unitRent?.enabled
       ? grossUnitRent(local.unitRent.groups)
-      : local?.sliderValue ?? null,
-    vacancyRate: local?.vacancyRate ?? null,
-    maintenanceRate: local?.maintenanceRate ?? null,
-    capExRate: local?.capExRate ?? null,
-    managementRate: local?.managementRate ?? null,
-    insuranceRate: local?.insuranceRate ?? null,
-    arv: local?.arv ?? null,
-    rehabBudget: local?.rehabBudget ?? null,
-    holdMonths: local?.holdMonths ?? null,
-    sellingCostRate: local?.sellingCostRate ?? null,
-    maoRulePercent: local?.maoRulePercent ?? null
+      : local?.sliderValue ?? null
   };
 }

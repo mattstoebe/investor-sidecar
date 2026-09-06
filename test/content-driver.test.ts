@@ -23,13 +23,22 @@ interface Driver {
   injectInto(target: InjectionTarget, button: Element): boolean;
   createCalculatorElement(
     handler: () => unknown,
-    options?: { className?: string; label?: string; invalidReason?: string; houseData?: Record<string, unknown> }
+    options?: {
+      className?: string;
+      label?: string;
+      ariaLabel?: string;
+      comp?: boolean;
+      invalidReason?: string;
+      houseData?: Record<string, unknown>;
+    }
   ): HTMLElement;
   ensureCalculatorStyles(): void;
   updateMapPinOcclusion(): void;
   ensureCalculatorOnDetailPage(): void;
   ensureCalculatorOnCard(cardEl: Element): void;
+  ensureCompBanner(): void;
   setCompSession(session: unknown): void;
+  setDemoGuideState(state: unknown): void;
   actionForListing(status: string, session: unknown): string;
   reconcileMapPins(): void;
   sweepMapPins(): void;
@@ -41,6 +50,7 @@ interface Driver {
   setSavedCompKeys(keys: string[]): void;
   mapHouseKey(house: unknown): string;
   installMapPinInterceptors(): void;
+  enrichTrackedHouseFromDetail(house: unknown): void;
   sendMessageCalls: Array<Record<string, unknown>>;
   StorageManager: {
     saveHouse(house: unknown): Promise<{ ok: boolean; reason?: string; added?: boolean; enriched?: boolean }>;
@@ -87,9 +97,10 @@ function loadDriver(
     'HomesAdapter',
     `${parsersSource}\n${withSiteOverride}; return {
       activateButton, injectInto, createCalculatorElement, ensureCalculatorStyles, ensureCalculatorOnDetailPage,
-      ensureCalculatorOnCard, actionForListing, updateMapPinOcclusion,
+      ensureCalculatorOnCard, ensureCompBanner, actionForListing, updateMapPinOcclusion,
       initAfterPrivacyConsent,
       setCompSession: (s) => { compSession = s; },
+      setDemoGuideState: (s) => { demoGuideState = s; },
       reconcileMapPins, sweepMapPins, mapHouseKey, installMapPinInterceptors,
       setShowHousesOnMap: (v) => {
         mapVisibilityState = { defaultVisible: v, exceptions: new Set() };
@@ -112,7 +123,7 @@ function loadDriver(
         savedCompKeys = new Set(keys);
         document.querySelectorAll('[data-sidecar-comp-key]').forEach((button) => syncSavedCalculator(button, null));
       },
-      StorageManager, buildComp
+      StorageManager, buildComp, enrichTrackedHouseFromDetail
     };`
   );
   // The driver registers a runtime message listener at load and messages the worker on
@@ -130,9 +141,21 @@ function loadDriver(
     },
     runtime: {
       onMessage: { addListener: () => {} },
-      sendMessage: async (message: Record<string, unknown>) => {
+      sendMessage: (message: Record<string, unknown>, callback?: (response: unknown) => void) => {
         sendMessageCalls.push(message);
-        return responseForMessage(message);
+        try {
+          const response = responseForMessage(message);
+          if (response instanceof Promise) {
+            return response.then((resolved) => {
+              callback?.(resolved);
+              return resolved;
+            });
+          }
+          callback?.(response);
+          return Promise.resolve(response);
+        } catch (error) {
+          return Promise.reject(error);
+        }
       },
       lastError: undefined as unknown
     }
@@ -160,6 +183,44 @@ describe('privacy consent', () => {
 
     expect(findCardElements).not.toHaveBeenCalled();
     expect(document.querySelector('.bp-CalculatorExtension')).toBeNull();
+  });
+});
+
+describe('Zillow enrichment navigation safety', () => {
+  it('contains no enrichment auto-scroll or scroll-authorization path', () => {
+    const content = readFileSync(resolve(__dirname, '../public/scripts/content.js'), 'utf8');
+    const background = readFileSync(resolve(__dirname, '../public/scripts/background.js'), 'utf8');
+
+    expect(content).not.toContain('runZillowEnrichmentScroll');
+    expect(content).not.toContain('claimZillowEnrichment');
+    expect(background).not.toContain('claimZillowEnrichment');
+    expect(background).not.toContain('zillowEnrichmentRequests');
+  });
+});
+
+describe('automatic detail-page enrichment retry', () => {
+  const detail = { source: 'zillow', propertyID: '123', details: { listingStatus: 'active' } };
+
+  it('does not cache an attempt made before the property was stored', () => {
+    const d = loadDriver(undefined, 1, () => ({ ok: true, tracked: false }));
+
+    d.enrichTrackedHouseFromDetail(detail);
+    d.enrichTrackedHouseFromDetail(detail);
+
+    expect(d.sendMessageCalls).toHaveLength(2);
+  });
+
+  it('caches a tracked partial response until Zillow exposes different data', () => {
+    const d = loadDriver(undefined, 1, () => ({ ok: true, tracked: true, enriched: false }));
+
+    d.enrichTrackedHouseFromDetail(detail);
+    d.enrichTrackedHouseFromDetail(detail);
+    d.enrichTrackedHouseFromDetail({
+      ...detail,
+      details: { listingStatus: 'active', propertyType: 'Condo' }
+    });
+
+    expect(d.sendMessageCalls).toHaveLength(2);
   });
 });
 
@@ -691,7 +752,7 @@ describe('detail-page injection', () => {
     expect(button.querySelector('.bp-CalculatorExtension__flash')).toBeNull();
   });
 
-  it('shows a valid Add as comp button on a monthly rental detail page', () => {
+  it('shows a valid Add rent comp button on a monthly rental detail page', () => {
     document.body.innerHTML = '<div id="bar"></div>';
     const d = loadDriver({
       ...detailSite(() => ({ container: document.getElementById('bar') })),
@@ -716,7 +777,7 @@ describe('detail-page injection', () => {
 
     const button = document.querySelector('.bp-CalculatorExtension');
     expect(button).not.toBeNull();
-    expect(button).toHaveTextContent('Add as comp');
+    expect(button).toHaveTextContent('Add rent comp');
     expect(button).not.toHaveAttribute('data-sidecar-invalid-comp');
   });
 });
@@ -747,6 +808,194 @@ describe('saved Analyze state', () => {
     d.setSavedHouseKeys([]);
     expect(button).toHaveAttribute('data-state', 'idle');
     expect(button).toHaveAttribute('aria-label', 'Analyze with Investor Sidecar');
+  });
+});
+
+describe('demo guide handoff', () => {
+  it('marks Analyze only on the listing site selected in the guide', () => {
+    const d = loadDriver({ id: 'redfin' });
+    d.setDemoGuideState({ enabled: true, entrySource: 'redfin', activeSubjectKey: null });
+
+    const button = d.createCalculatorElement(() => ({ ok: true }), {
+      label: 'Analyze',
+      houseData: { source: 'redfin', propertyID: '42' }
+    });
+
+    expect(button).toHaveAttribute('data-sidecar-demo-next', '1');
+
+    d.setDemoGuideState({ enabled: true, entrySource: 'zillow', activeSubjectKey: null });
+    const otherSiteButton = d.createCalculatorElement(() => ({ ok: true }), {
+      label: 'Analyze',
+      houseData: { source: 'redfin', propertyID: '43' }
+    });
+    expect(otherSiteButton).not.toHaveAttribute('data-sidecar-demo-next');
+  });
+
+  it('marks rent-comp actions and keeps the page indicator brief', () => {
+    const d = loadDriver();
+    const session = {
+      kind: 'rent',
+      targetKey: 'redfin:subject',
+      unitGroup: { label: 'Garden unit' },
+      subject: { address: '123 Main St', beds: 3, baths: 2 }
+    };
+    d.setCompSession(session);
+    d.setDemoGuideState({ enabled: true, activeSubjectKey: 'redfin:subject' });
+
+    const button = d.createCalculatorElement(() => ({ ok: true }), {
+      label: 'Add rent comp',
+      comp: true,
+      houseData: { source: 'redfin', propertyID: 'comp-1' }
+    });
+    d.ensureCompBanner();
+
+    expect(button).toHaveAttribute('data-sidecar-demo-next', '1');
+    expect(document.getElementById('sidecar-comp-banner')).toHaveTextContent('Looking for comps');
+    expect(document.getElementById('sidecar-comp-banner')).toHaveAttribute(
+      'aria-label', 'Looking for rent comps for 123 Main St'
+    );
+    expect(document.getElementById('sidecar-comp-banner-done')).toHaveTextContent('Done');
+  });
+
+  it('keeps the ordinary comp banner concise outside the demo', () => {
+    const d = loadDriver();
+    d.setCompSession({
+      kind: 'sold',
+      targetKey: 'redfin:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    expect(document.getElementById('sidecar-comp-banner')).not.toHaveTextContent('Demo');
+    expect(document.getElementById('sidecar-comp-banner-done')).toHaveTextContent('Done');
+  });
+
+  // Zillow ships no listingStatusFromCard, so its sale cards score 'unknown' whenever the
+  // card extract comes back empty. The banner used to key off that classification and
+  // stayed its normal purple on exactly the pages where every button had been suppressed.
+  it('warns whenever no card can take a comp, even with an unclassifiable page', () => {
+    document.body.innerHTML = '<article id="mystery-card"></article>';
+    const card = document.getElementById('mystery-card')!;
+    const d = loadDriver({
+      id: 'zillow',
+      isDetailPage: () => false,
+      findCardElements: () => [card],
+      isInjectableCard: () => true,
+      extractFromCard: () => null
+    });
+    d.setCompSession({
+      kind: 'rent',
+      targetKey: 'zillow:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    const banner = document.getElementById('sidecar-comp-banner')!;
+    expect(banner).toHaveAttribute('data-sidecar-context-warning');
+    expect(banner).toHaveTextContent('Rent comp mode — no rentals on this page');
+  });
+
+  // The mirror case: a sale-comp hunt parked on rental results was silently unusable.
+  it('warns a sale-comp session sitting on rental results', () => {
+    document.body.innerHTML = '<article id="rental-card"></article>';
+    const card = document.getElementById('rental-card')!;
+    const d = loadDriver({
+      id: 'zillow',
+      isDetailPage: () => false,
+      findCardElements: () => [card],
+      isInjectableCard: () => true,
+      extractFromCard: () => ({ source: 'zillow', propertyID: '42', price: '$2,400/mo' }),
+      listingStatusFromCard: () => 'rental'
+    });
+    d.setCompSession({
+      kind: 'sold',
+      targetKey: 'zillow:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    const banner = document.getElementById('sidecar-comp-banner')!;
+    expect(banner).toHaveAttribute('data-sidecar-context-warning');
+    expect(banner).toHaveTextContent('Sale comp mode — no sale listings on this page');
+  });
+
+  // A results page still rendering its skeletons has nothing to judge yet; a red warning
+  // there would flash on correct pages during load.
+  it('leaves the banner normal while no card is injectable yet', () => {
+    document.body.innerHTML = '<article id="skeleton-card"></article>';
+    const card = document.getElementById('skeleton-card')!;
+    const d = loadDriver({
+      id: 'zillow',
+      isDetailPage: () => false,
+      findCardElements: () => [card],
+      isInjectableCard: () => false,
+      extractFromCard: () => null
+    });
+    d.setCompSession({
+      kind: 'rent',
+      targetKey: 'zillow:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    const banner = document.getElementById('sidecar-comp-banner')!;
+    expect(banner).not.toHaveAttribute('data-sidecar-context-warning');
+    expect(banner).toHaveTextContent('Looking for comps');
+  });
+
+  it('turns the rent-comp banner into a red warning on sale results', () => {
+    document.body.innerHTML = '<article id="sale-card"></article>';
+    const card = document.getElementById('sale-card')!;
+    const d = loadDriver({
+      id: 'redfin',
+      isDetailPage: () => false,
+      findCardElements: () => [card],
+      isInjectableCard: () => true,
+      extractFromCard: () => ({ source: 'redfin', propertyID: '42', price: '$400,000' }),
+      listingStatusFromCard: () => 'active'
+    });
+    d.setCompSession({
+      kind: 'rent',
+      targetKey: 'redfin:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    const banner = document.getElementById('sidecar-comp-banner')!;
+    expect(banner).toHaveAttribute('data-sidecar-context-warning');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent('Rent comp mode — no rentals on this page');
+    expect(document.getElementById('sidecar-comp-banner-done')).toHaveTextContent('Exit comp mode');
+  });
+
+  it('keeps the normal rent-comp banner on rental results', () => {
+    document.body.innerHTML = '<article id="rental-card"></article>';
+    const card = document.getElementById('rental-card')!;
+    const d = loadDriver({
+      id: 'zillow',
+      isDetailPage: () => false,
+      findCardElements: () => [card],
+      isInjectableCard: () => true,
+      extractFromCard: () => ({ source: 'zillow', propertyID: '42', price: '$2,400/mo' }),
+      listingStatusFromCard: () => 'rental'
+    });
+    d.setCompSession({
+      kind: 'rent',
+      targetKey: 'zillow:subject',
+      subject: { address: '123 Main St' }
+    });
+
+    d.ensureCompBanner();
+
+    const banner = document.getElementById('sidecar-comp-banner')!;
+    expect(banner).not.toHaveAttribute('data-sidecar-context-warning');
+    expect(banner).toHaveAttribute('role', 'status');
+    expect(banner).toHaveTextContent('Looking for comps');
   });
 });
 
@@ -792,7 +1041,7 @@ describe('card injection: rental listings outside comp mode', () => {
     d.ensureCalculatorOnCard(card);
     const button = card.querySelector('.bp-CalculatorExtension');
     expect(button).not.toBeNull();
-    expect(button!.getAttribute('aria-label')).toContain('Add as comp');
+    expect(button).toHaveAttribute('aria-label', 'Add rent comp for 123 Main St');
   });
 });
 
@@ -931,7 +1180,18 @@ describe('button appearance', () => {
     expect(bannerRule).toMatch(/position:\s*fixed/);
     expect(bannerRule).toMatch(/bottom:\s*16px/);
     expect(bannerRule).toMatch(/left:\s*16px/);
+    expect(bannerRule).toMatch(/font-size:\s*14px/);
+    expect(bannerRule).toMatch(/padding:\s*12px 16px/);
     expect(bannerRule).not.toMatch(/(?:top|right):\s*12px/);
+  });
+
+  it('makes the incompatible rent-comp page warning larger and red', () => {
+    driver.ensureCalculatorStyles();
+    const css = document.getElementById('calculator-styles')!.textContent!;
+    const warningRule = css.match(/#sidecar-comp-banner\[data-sidecar-context-warning="1"\]\s*\{([^}]*)\}/)?.[1] ?? '';
+    expect(warningRule).toMatch(/background:\s*#991B1B/i);
+    expect(warningRule).toMatch(/font-size:\s*15px/);
+    expect(warningRule).toMatch(/padding:\s*16px 18px/);
   });
 });
 
@@ -1048,7 +1308,7 @@ describe('comp eligibility respects an adapter-declared id rule', () => {
     const card = render({ isValidPropertyId: (id: unknown) => /^[a-z0-9]{6,}$/i.test(String(id ?? '')) });
     const button = card.querySelector('.bp-CalculatorExtension');
     expect(button).not.toBeNull();
-    expect(button!.getAttribute('aria-label')).toContain('Add as comp');
+    expect(button).toHaveAttribute('aria-label', 'Add sale comp for 123 Main St');
   });
 
   it('marks it red when the adapter declares nothing, keeping the digits-only default', () => {

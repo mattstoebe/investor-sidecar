@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { render, screen, fireEvent, waitFor } from '@testing-library/react';
-import { HouseCard, ParametersSelector, DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
+import { AppearanceMenu, HouseCard, ParametersSelector, DEFAULT_GLOBAL_PARAMETERS } from '../src/App';
 import type { House, GlobalParameters } from '../src/App';
 
 /**
@@ -285,6 +285,7 @@ describe('clamped values are reconciled on blur', () => {
   it('reconciles a global assumption field as well as a per-house one', () => {
     render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={() => {}} />);
     fireEvent.click(screen.getByText('Global Parameters'));
+    fireEvent.click(screen.getByRole('button', { name: 'Operating assumptions' }));
     const input = document.getElementById('vacancyRateInput') as HTMLInputElement; // max 100
 
     fireEvent.change(input, { target: { value: '250' } });
@@ -294,18 +295,19 @@ describe('clamped values are reconciled on blur', () => {
 
   it('starts global parameters collapsed and opens them on request', () => {
     render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={() => {}} />);
-    const input = document.getElementById('vacancyRateInput')!;
-    const content = input.closest('.space-y-5');
+    const toggle = screen.getByRole('button', { name: 'Global Parameters' });
 
-    expect(content).toHaveClass('hidden');
-    fireEvent.click(screen.getByText('Global Parameters'));
-    expect(content).not.toHaveClass('hidden');
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByRole('button', { name: 'Financing' })).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.getByRole('button', { name: 'Operating assumptions' })).toHaveAttribute('aria-expanded', 'false');
   });
 
-  it('offers persisted compact, standard, and large panel text sizes', () => {
+  it('offers persisted compact, standard, and large panel text sizes in Appearance', () => {
     const setParameters = vi.fn();
-    render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={setParameters} />);
-    fireEvent.click(screen.getByText('Global Parameters'));
+    render(<AppearanceMenu parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={setParameters} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Appearance settings' }));
 
     expect(screen.getByTestId('font-size-standard')).toHaveAttribute('aria-pressed', 'true');
     fireEvent.click(screen.getByTestId('font-size-large'));
@@ -316,6 +318,7 @@ describe('clamped values are reconciled on blur', () => {
     const setParameters = vi.fn();
     render(<ParametersSelector parameters={DEFAULT_GLOBAL_PARAMETERS} setParameters={setParameters} />);
     fireEvent.click(screen.getByText('Global Parameters'));
+    fireEvent.click(screen.getByRole('button', { name: 'Financing' }));
 
     expect(screen.queryByText(/max cash down/i)).not.toBeInTheDocument();
     fireEvent.click(screen.getByTestId('global-down-payment-mode-dollars'));

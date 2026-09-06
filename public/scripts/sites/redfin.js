@@ -97,6 +97,17 @@ var RedfinAdapter = (function () {
     return Boolean(document.querySelector('[data-rf-test-name="stat-price"]'));
   }
 
+  /**
+   * The for-sale detail page's stat block, which holds the price/beds/baths/sqft
+   * `data-rf-test-id` elements. Redfin renamed the wrapper to .HomeMainStatsV2
+   * ("addressBannerRevamp") while leaving those inner test ids intact; the old class is
+   * retained because a single stale selector here silently disables the whole detail
+   * page -- extractFromDetailPage returns null, so the page contributes no Analyze button
+   * and never sends the enrichment message that clears a house's basic-details flag.
+   * Verified live 2026-09-05.
+   */
+  const MAIN_STATS_SELECTOR = '.home-main-stats-variant, .HomeMainStatsV2';
+
   function redfinTaxDetails() {
     const history = [];
     for (const row of document.querySelectorAll('.BasicTable__row')) {
@@ -138,6 +149,8 @@ var RedfinAdapter = (function () {
       estimatedMonthlyAmount,
       sourceKind: latest ? 'public-history' : 'payment-estimate',
       sourceLabel: latest ? 'Redfin tax history' : 'Redfin payment estimate',
+      annualSourceLabel: latest ? 'Redfin tax history' : null,
+      estimatedSourceLabel: estimatedMonthlyAmount !== null ? 'Redfin payment estimate' : null,
       history: history.slice(0, 10)
     };
   }
@@ -220,7 +233,7 @@ var RedfinAdapter = (function () {
     isDetailPage() {
       return Boolean(
         document.querySelector('.MainHouseInfoPanel') ||
-        document.querySelector('.home-main-stats-variant') ||
+        document.querySelector(MAIN_STATS_SELECTOR) ||
         isRentalTemplate()
       );
     },
@@ -252,7 +265,7 @@ var RedfinAdapter = (function () {
       // appended here, because prepending would put us ahead of the address itself.
       const nearAddress = P.firstUsable([
         document.querySelector('.bp-homeAddress')?.parentElement,
-        document.querySelector('.home-main-stats-variant')?.parentElement
+        document.querySelector(MAIN_STATS_SELECTOR)?.parentElement
       ]);
       return nearAddress ? { container: nearAddress, insertAfter: null, position: 'append' } : null;
     },
@@ -284,7 +297,7 @@ var RedfinAdapter = (function () {
         };
       }
 
-      const statsContainer = document.querySelector('.home-main-stats-variant');
+      const statsContainer = document.querySelector(MAIN_STATS_SELECTOR);
       if (!statsContainer) return null;
 
       const address = document.querySelector('.bp-homeAddress .full-address')?.textContent?.trim() ?? null;

@@ -38,7 +38,9 @@ export default function RentSection({
   breakEvenRent,
   rentValueSource,
   rentComps,
-  setPropertyRent
+  setPropertyRent,
+  demoHighlighted = false,
+  demoUnitGroupId = null
 }: {
   house: House;
   editingUnitMix: boolean;
@@ -58,6 +60,8 @@ export default function RentSection({
   rentValueSource: RentValueSource;
   rentComps: Comp[];
   setPropertyRent: (amount: number, commitNow?: boolean) => void;
+  demoHighlighted?: boolean;
+  demoUnitGroupId?: string | null;
 }) {
   if (editingUnitMix) {
     return (
@@ -139,10 +143,18 @@ export default function RentSection({
                 </label>
               </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs text-gray-400 dark:text-gray-500">Find comps</span>
-                <CompSearchLinks kind="rent" subjectSource={house.source ?? 'redfin'} contextLabel={groupLabel}
-                  testIdSuffix={`-${group.id}`} onStart={(source) => findComps(source, group.id)} />
+              <div className={`flex flex-wrap items-center justify-between gap-2 rounded px-1 py-1 ${
+                demoHighlighted && demoUnitGroupId === group.id
+                  ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800'
+                  : ''}`}>
+                <span className={`text-xs ${demoHighlighted && demoUnitGroupId === group.id
+                  ? 'font-semibold text-indigo-700 dark:text-indigo-300'
+                  : 'text-gray-400 dark:text-gray-500'}`}>
+                  {demoHighlighted && demoUnitGroupId === group.id ? 'Click a site →' : 'Find comps'}
+                </span>
+                <CompSearchLinks kind="rent" contextLabel={groupLabel}
+                  testIdSuffix={`-${group.id}`} demoHighlighted={demoHighlighted && demoUnitGroupId === group.id}
+                  onStart={(source) => findComps(source, group.id)} />
               </div>
               <RentRangeControl value={group.monthlyRent} comps={groupComps} bounds={bounds}
                 ariaLabel={`${groupLabel} selected rent per unit`} onChange={(amount) => updateUnitGroupRent(group.id, amount)} />
@@ -205,10 +217,16 @@ export default function RentSection({
         <p className="text-[11px] text-gray-400 dark:text-gray-500" data-testid="rent-value-source">{RENT_SOURCE_LABELS[rentValueSource]}</p>
       </div>
       <div className="w-full max-w-[600px]">
-        <div className="mb-4">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Rent comps</span>
-            <CompSearchLinks kind="rent" subjectSource={house.source ?? 'redfin'} onStart={(source) => findComps(source)} />
+        <div className={`mb-4 rounded ${demoHighlighted
+          ? 'ring-2 ring-indigo-500 ring-offset-2 dark:ring-offset-gray-800' : ''}`}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className={`text-xs font-medium uppercase tracking-wide ${demoHighlighted
+              ? 'text-indigo-700 dark:text-indigo-300'
+              : 'text-gray-400 dark:text-gray-500'}`}>
+              {demoHighlighted ? 'Click a site to find rent comps →' : 'Rent comps'}
+            </span>
+            <CompSearchLinks kind="rent" demoHighlighted={demoHighlighted}
+              onStart={(source) => findComps(source)} />
           </div>
           <RentRangeControl value={Number(sliderValue) || null} comps={rentComps} bounds={chartBounds}
             onChange={(amount) => setPropertyRent(amount)} />

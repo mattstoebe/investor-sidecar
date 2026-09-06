@@ -106,15 +106,16 @@ The same rule is used by rental, flip, and BRRRR calculations and by the Excel f
 
 ## Excel export
 
-`export.ts` builds exactly two tabular models:
-
-- `Houses`: one row per subject property, including enriched facts, assumptions, tax data,
-  formula-driven analysis, and rent/sale comp summaries.
-- `House Comps`: one row per subject/comp relationship, with formulas that look the subject
-  up on `Houses` and calculate amount, percentage, size, bed, and bath deltas.
+`download-report.ts` is the production download boundary. `report-workbook.ts` builds a
+portfolio index, one editable analysis sheet per property, and a comps sheet. `export.ts` is
+retained only as a legacy workbook model for regression coverage; production code does not
+import it.
 
 Inputs are ordinary numeric cells. Derived outputs are Excel formulas, so changing an
 assumption in the workbook recalculates dependent values. URLs are exported as hyperlinks.
+Workbook formulas must preserve the same policy as the calculation kernels: CapEx is part of
+NOI, PMI applies below 20% down, BRRRR acquisition carry is interest-only, and stabilized tax
+uses ARV whenever tax is rate-based.
 
 ## Build and testing
 

@@ -16,6 +16,7 @@ const house = (overrides: Partial<House> = {}): House => ({
   url: 'https://www.redfin.com/TX/Fort-Worth/123-Example-St/home/12345',
   latitude: 32.7,
   longitude: -97.3,
+  details: { propertyType: 'Single Family', enrichedAt: 1234 },
   ...overrides
 });
 
@@ -29,6 +30,13 @@ describe('HouseCard', () => {
     // under a row of dashes, so the strip is absent entirely.
     expect(screen.getByTestId('needs-rent-hint')).toBeInTheDocument();
     expect(screen.queryByTestId('verdict-strip')).not.toBeInTheDocument();
+  });
+
+  it('highlights Purchase and Expenses during the assumptions step', () => {
+    render(<HouseCard house={house()} globalParams={globalParams} demoTarget="assumptions" />);
+
+    expect(screen.getByTestId('toggle-purchase').parentElement).toHaveClass('ring-2');
+    expect(screen.getByTestId('toggle-expenses').parentElement).toHaveClass('ring-2');
   });
 
   it('collapses all card detail behind a status-bearing header', () => {
@@ -45,10 +53,13 @@ describe('HouseCard', () => {
 
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByTestId('rent-field')).not.toBeInTheDocument();
-    expect(screen.getByLabelText('Remove house')).toBeInTheDocument();
     expect(screen.getByLabelText(/Open listing on/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Show .* on map/i)).toBeInTheDocument();
     expect(screen.getByLabelText('Expand house details')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByLabelText('More property actions'));
+    expect(screen.getByRole('menuitem', { name: 'Remove property' })).toBeInTheDocument();
+    expect(screen.getByRole('menuitem', { name: 'Refresh listing details' })).toBeInTheDocument();
 
     fireEvent.click(toggle);
 
@@ -85,7 +96,7 @@ describe('HouseCard', () => {
     expect(visibleButton).toHaveClass('bg-pink-100');
   });
 
-  it('shows a red unavailable map icon when coordinates are missing, even if visibility is on', () => {
+  it('does not show a map action when coordinates are unavailable', () => {
     const onShowOnMap = vi.fn();
     render(
       <HouseCard
@@ -96,25 +107,11 @@ describe('HouseCard', () => {
       />
     );
 
-    const unavailable = screen.getByLabelText(/Location unavailable.*enrich from Zillow/i);
-    // aria-disabled keeps the control focusable so keyboard users can reach its help.
-    expect(unavailable).toHaveAttribute('aria-disabled', 'true');
-    expect(unavailable).toHaveAttribute('aria-pressed', 'false');
-    expect(unavailable).toHaveClass('text-red-600');
-    expect(unavailable).not.toHaveClass('bg-pink-100');
-    fireEvent.click(unavailable);
+    expect(screen.queryByLabelText(/(?:Show|Hide) .* on map/i)).not.toBeInTheDocument();
     expect(onShowOnMap).not.toHaveBeenCalled();
-    fireEvent.focus(unavailable);
-    expect(screen.getByRole('tooltip')).toHaveTextContent(
-      'Location unavailable. Try Enrich to capture it from Zillow.'
-    );
-    expect(unavailable).toHaveAttribute('aria-describedby', screen.getByRole('tooltip').id);
-    const enrich = screen.getByLabelText(/Enrich .* from Zillow/i);
-    fireEvent.focus(enrich);
-    expect(screen.getByTestId('enrichment-tooltip')).toHaveTextContent('Enrich');
   });
 
-  it('replaces the enrichment action with a checkmark and Enriched tooltip when complete', () => {
+  it('does not mistake a timestamp with no supplemental fields for completed details', () => {
     render(
       <HouseCard
         house={house({ details: { enrichedAt: 1234 } })}
@@ -122,11 +119,51 @@ describe('HouseCard', () => {
       />
     );
 
-    expect(screen.queryByLabelText(/Enrich .* from/i)).not.toBeInTheDocument();
-    const complete = screen.getByLabelText(/Enriched 123 Example St/i);
-    expect(complete).toHaveAttribute('role', 'status');
-    fireEvent.focus(complete);
-    expect(screen.getByTestId('enrichment-tooltip')).toHaveTextContent('Enriched');
+    // A timestamp with no supplemental fields is not complete.
+    expect(screen.getByTestId('basic-listing-details')).toBeInTheDocument();
+    expect(screen.queryByLabelText(/Open listing on/i)).not.toBeInTheDocument();
+  });
+
+  it('labels a map-added property as basic and opens Zillow to complete it', () => {
+    const open = vi.spyOn(window, 'open').mockImplementation(() => null);
+    render(<HouseCard house={house({
+      source: 'zillow',
+      url: 'https://www.zillow.com/homedetails/example/12345_zpid/',
+      details: undefined
+    })} globalParams={globalParams} />);
+
+    expect(screen.getByTestId('basic-listing-details')).toHaveTextContent('Basic details');
+    fireEvent.click(screen.getByRole('button', { name: /Open Zillow listing to complete/i }));
+    expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({
+      action: 'startZillowEnrichment',
+      propertyID: '12345',
+      url: 'https://www.zillow.com/homedetails/example/12345_zpid/'
+    }, expect.any(Function));
+    expect(open).not.toHaveBeenCalled();
+    open.mockRestore();
+  });
+
+  it('removes the basic-details prompt after meaningful listing data arrives', () => {
+    render(<HouseCard house={house({
+      source: 'zillow',
+      details: { propertyType: 'Condo', enrichedAt: 1234 }
+    })} globalParams={globalParams} />);
+
+    expect(screen.queryByTestId('basic-listing-details')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/Open listing on Zillow/i)).toBeInTheDocument();
+  });
+
+  it('offers a single-property export once the analysis is ready', async () => {
+    const onExport = vi.fn().mockResolvedValue(undefined);
+    const analyzed = house({ localParams: { sliderValue: 2500 } });
+    render(<HouseCard house={analyzed} globalParams={globalParams} onExport={onExport} />);
+
+    expect(screen.queryByRole('menuitem', { name: 'Export to Excel' })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'More property actions' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Export to Excel' }));
+
+    await waitFor(() => expect(onExport).toHaveBeenCalledWith(analyzed));
+    expect(screen.queryByRole('menuitem', { name: 'Export to Excel' })).not.toBeInTheDocument();
   });
 
   // The regression that made houses silently vanish from the panel.
@@ -378,6 +415,65 @@ describe('HouseCard', () => {
     expect(overriddenCashFlow).not.toBe(defaultCashFlow);
   });
 
+  it('keeps paid tax history opt-in and persists the selected year', async () => {
+    render(<HouseCard house={house({
+      details: { tax: {
+        annualAmount: 1582,
+        year: 2024,
+        estimatedMonthlyAmount: 508,
+        estimatedSourceLabel: 'Zillow payment estimate',
+        history: [
+          { year: 2024, annualAmount: 1582, assessedValue: 44900 },
+          { year: 2023, annualAmount: 1500, assessedValue: 43000 }
+        ]
+      } },
+      localParams: { sliderValue: 2500 }
+    })} globalParams={globalParams} />);
+
+    fireEvent.click(screen.getByTestId('toggle-expenses'));
+    expect(screen.getByLabelText('Property tax basis')).toHaveValue('rate');
+    expect(screen.getByText(/Using: Global manual tax rate/)).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Property tax basis'), { target: { value: 'history' } });
+    expect(screen.getByLabelText('Paid property tax year')).toHaveValue('2024');
+    fireEvent.change(screen.getByLabelText('Paid property tax year'), { target: { value: '2023' } });
+    expect(screen.getByText(/Using: 2023 paid tax/)).toBeInTheDocument();
+
+    await waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'updateLocalParams',
+      localParams: expect.objectContaining({ taxValueSource: 'history', taxHistoryYear: 2023 })
+    })));
+  });
+
+  it('uses the underwriting baseline by default in the app and stores edits separately', async () => {
+    render(<HouseCard
+      house={house({
+        details: { tax: { estimatedMonthlyAmount: 900, estimatedSourceLabel: 'Site estimate' } },
+        localParams: { sliderValue: 2500 }
+      })}
+      globalParams={globalParams}
+      taxBaseline={{
+        zip: '76179', effectiveRate: 0.01423857, aggregateTax: 100,
+        aggregateHomeValue: 7000, relativeMarginOfError: 0.08,
+        confidence: 'high', vintage: 2024
+      }}
+    />);
+
+    fireEvent.click(screen.getByTestId('toggle-expenses'));
+    expect(screen.getByLabelText('Property tax basis')).toHaveValue('zip');
+    expect(screen.getByText(/Using: Underwriting estimate · ZIP 76179 · highest of 1 matched baseline/)).toBeInTheDocument();
+    expect(screen.getByText(/not an assessor quote/)).toBeInTheDocument();
+    expect(screen.getByTestId('rate-field-Property tax')).toHaveValue('1.423857');
+
+    fireEvent.change(screen.getByTestId('rate-field-Property tax'), { target: { value: '1.6' } });
+    fireEvent.blur(screen.getByTestId('rate-field-Property tax'));
+
+    await waitFor(() => expect(chrome.runtime.sendMessage).toHaveBeenCalledWith(expect.objectContaining({
+      action: 'updateLocalParams',
+      localParams: expect.objectContaining({ taxValueSource: 'zip', zipTaxRate: 1.6 })
+    })));
+  });
+
   /**
    * Regression: switching a house's mode while a section only the old mode has (Rent,
    * absent from Flip) is open used to crash the whole card. `openSection` survives the
@@ -420,7 +516,23 @@ describe('HouseCard comps', () => {
     expect(screen.getByTestId('find-rent-comps-redfin')).toBeInTheDocument();
     expect(screen.getByTestId('find-rent-comps-zillow')).toBeInTheDocument();
     expect(screen.getByTestId('find-rent-comps-homes')).toBeInTheDocument();
+    expect(screen.getByTestId('find-rent-comps-redfin')).toHaveClass('border-gray-200');
+    expect(screen.getByTestId('find-rent-comps-zillow')).toHaveClass('border-gray-200');
+    expect(screen.getByTestId('find-rent-comps-homes')).toHaveClass('border-gray-200');
+    expect(screen.getByTestId('find-rent-comps-redfin')).toHaveTextContent(/^Redfin$/);
+    expect(screen.getByTestId('find-rent-comps-zillow')).toHaveTextContent(/^Zillow$/);
+    expect(screen.getByTestId('find-rent-comps-homes')).toHaveTextContent(/^Homes\.com$/);
     expect(screen.queryByTestId('comp-dots')).not.toBeInTheDocument();
+  });
+
+  it('makes the rent-comp site buttons explicit during the guided step', () => {
+    render(<HouseCard house={house()} globalParams={globalParams} demoTarget="rent-comps" />);
+    fireEvent.click(screen.getByTestId('toggle-income'));
+
+    expect(screen.getByText(/Click a site to find rent comps/i)).toBeInTheDocument();
+    expect(screen.getByTestId('find-rent-comps-redfin')).toHaveClass('border-gray-200');
+    expect(screen.getByTestId('find-rent-comps-zillow')).toHaveClass('border-gray-200');
+    expect(screen.getByTestId('find-rent-comps-homes')).toHaveClass('border-gray-200');
   });
 
   it('keeps rent-comp rows collapsed until the compact summary is expanded', () => {
@@ -624,6 +736,9 @@ describe('HouseCard comps', () => {
     expect(screen.getByTestId('find-sale-comps-redfin')).toBeInTheDocument();
     expect(screen.getByTestId('find-sale-comps-zillow')).toBeInTheDocument();
     expect(screen.getByTestId('find-sale-comps-homes')).toBeInTheDocument();
+    expect(screen.getByTestId('find-sale-comps-redfin')).toHaveTextContent(/^Redfin$/);
+    expect(screen.getByTestId('find-sale-comps-zillow')).toHaveTextContent(/^Zillow$/);
+    expect(screen.getByTestId('find-sale-comps-homes')).toHaveTextContent(/^Homes\.com$/);
     expect(screen.getByTestId('sale-range-control')).toBeInTheDocument();
     expect(screen.getByRole('slider', { name: 'Selected after-repair value' }))
       .toHaveAttribute('min', '420000');

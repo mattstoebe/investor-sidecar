@@ -8,7 +8,7 @@ const OBSERVER_OPTIONS = { childList: true, subtree: true };
 const PRIVACY_CONSENT_KEY = 'privacyConsentVersion';
 const PRIVACY_CONSENT_VERSION = 1;
 /** Bump when shipping a change that needs to be confirmed as loaded in the browser. */
-const SIDECAR_BUILD = '2026-08-11.2';
+const SIDECAR_BUILD = '2026-09-05.2';
 
 const ADAPTERS = [RedfinAdapter, ZillowAdapter, HomesAdapter];
 const site = ADAPTERS.find(a => a.matchesHost(window.location.hostname)) ?? null;
@@ -107,6 +107,12 @@ function ensureCalculatorStyles() {
       .bp-CalculatorExtension[data-sidecar-invalid-comp="1"]:not([data-state="saved"], [data-state="error"]) svg {
         fill: currentColor;
       }
+      .bp-CalculatorExtension[data-sidecar-demo-next="1"] {
+        border-radius: 6px;
+        outline: 3px solid #818CF8;
+        outline-offset: 3px;
+        box-shadow: 0 0 0 6px rgba(129, 140, 248, 0.2);
+      }
 
       /* Homes.com's map popup groups its native controls at the top right, unlike
          ordinary results-card actions. Position this map-only calculator in that
@@ -120,7 +126,7 @@ function ensureCalculatorStyles() {
 
       /* The session banner. Keep it at the bottom-left, away from sticky search/filter
          headers and the right-side map controls/Sidecar panel. It remains fixed and
-         compact so the active comp target stays visible without covering navigation. */
+         compact so the active comp state stays visible without covering navigation. */
       #sidecar-comp-banner {
         position: fixed;
         bottom: 16px;
@@ -129,13 +135,14 @@ function ensureCalculatorStyles() {
         display: flex;
         align-items: center;
         gap: 12px;
-        padding: 10px 14px;
+        padding: 12px 16px;
         max-width: min(360px, calc(100vw - 24px));
         border-radius: 8px;
         background: #1E1B4B;
         color: #fff;
         font-family: inherit;
-        font-size: 12px;
+        font-size: 14px;
+        font-weight: 600;
         line-height: 1.4;
         box-shadow: 0 4px 16px rgba(0, 0, 0, 0.3);
       }
@@ -150,6 +157,26 @@ function ensureCalculatorStyles() {
         cursor: pointer;
       }
       #sidecar-comp-banner-done:hover { background: rgba(255, 255, 255, 0.12); }
+      #sidecar-comp-banner[data-sidecar-context-warning="1"] {
+        flex-wrap: wrap;
+        padding: 16px 18px;
+        max-width: min(520px, calc(100vw - 32px));
+        border: 2px solid #FCA5A5;
+        background: #991B1B;
+        font-size: 15px;
+        font-weight: 600;
+        box-shadow: 0 8px 28px rgba(127, 29, 29, 0.45);
+      }
+      #sidecar-comp-banner[data-sidecar-context-warning="1"] #sidecar-comp-banner-done {
+        border-color: #fff;
+        background: #fff;
+        color: #991B1B;
+        padding: 8px 14px;
+        font-weight: 700;
+      }
+      #sidecar-comp-banner[data-sidecar-context-warning="1"] #sidecar-comp-banner-done:hover {
+        background: #FEE2E2;
+      }
 
       .sidecar-MapPin {
         position: absolute;
@@ -539,6 +566,7 @@ const handleCapture = async (extract, missingDataReason) => {
 let compSession = null;
 let savedHouseKeys = new Set();
 let savedCompKeys = new Set();
+let demoGuideState = null;
 // Initial injection waits for these lookups. Without this gate a refreshed detail page
 // briefly inserted an optimistic purple button before storage had identified it as saved.
 let calculatorIdentityReady = false;
@@ -557,6 +585,14 @@ function syncSavedCalculator(button, houseData) {
     if (!key) return;
     button.dataset.sidecarCompKey = key;
     const saved = savedCompKeys.has(key);
+    const demoNext = Boolean(
+      demoGuideState?.enabled
+      && compSession
+      && demoGuideState.activeSubjectKey === compSession.targetKey
+      && compSession.kind === 'rent'
+    );
+    if (demoNext && !saved) button.dataset.sidecarDemoNext = '1';
+    else delete button.dataset.sidecarDemoNext;
     if (saved) {
       button.dataset.sidecarPersistentSaved = '1';
       button.dataset.state = 'saved';
@@ -575,7 +611,7 @@ function syncSavedCalculator(button, houseData) {
       }
       button.setAttribute('aria-label', compCardAriaLabel());
       if (button._sidecarLabelElement) {
-        button._sidecarLabelElement.textContent = button._sidecarDefaultLabel || 'Add as comp';
+        button._sidecarLabelElement.textContent = button._sidecarDefaultLabel || compButtonLabel();
       }
     }
     return;
@@ -586,6 +622,14 @@ function syncSavedCalculator(button, houseData) {
   if (!key) return;
   button.dataset.sidecarPropertyKey = key;
   const saved = savedHouseKeys.has(key);
+  const demoNext = Boolean(
+    demoGuideState?.enabled
+    && demoGuideState.entrySource === site?.id
+    && !demoGuideState.activeSubjectKey
+    && !saved
+  );
+  if (demoNext) button.dataset.sidecarDemoNext = '1';
+  else delete button.dataset.sidecarDemoNext;
   if (saved) {
     button.dataset.sidecarPersistentSaved = '1';
     button.dataset.state = 'saved';
@@ -605,17 +649,20 @@ function syncSavedCalculator(button, houseData) {
 
 async function refreshSavedHouseKeys() {
   try {
-    const stored = await chrome.storage.local.get('storedHouses');
+    const stored = await chrome.storage.local.get(['storedHouses', 'demoGuide']);
     const houses = Array.isArray(stored.storedHouses) ? stored.storedHouses : [];
+    demoGuideState = stored.demoGuide && typeof stored.demoGuide === 'object'
+      ? stored.demoGuide
+      : null;
     savedHouseKeys = new Set(
       houses
         .filter((house) => house?.propertyID)
         .map(mapHouseKey)
     );
+    const keys = [];
     const target = compSession
       ? houses.find((house) => mapHouseKey(house) === compSession.targetKey)
       : null;
-    const keys = [];
     for (const comp of target?.comps ?? []) {
       const key = compStateKey(comp, comp.kind, comp.unitGroupId);
       if (key) keys.push(key);
@@ -628,10 +675,12 @@ async function refreshSavedHouseKeys() {
   } catch {
     savedHouseKeys = new Set();
     savedCompKeys = new Set();
+    demoGuideState = null;
   }
   document.querySelectorAll('[data-sidecar-property-key], [data-sidecar-comp-key]').forEach((button) => {
     syncSavedCalculator(button, null);
   });
+  ensureCompBanner();
 }
 
 /** The short form of the subject's address, for a button's accessible name and the banner. */
@@ -640,16 +689,11 @@ function compSubjectStreet() {
 }
 
 function compCardAriaLabel() {
-  return `Add as comp for ${compSubjectStreet()}`;
+  return `Add ${compSession?.kind === 'sold' ? 'sale' : 'rent'} comp for ${compSubjectStreet()}`;
 }
 
-/** "$425,000" as-is; a bare "425000" (Redfin's detail-page stats carry no $ sign) gets one. */
-function displayCompPrice(price) {
-  const s = String(price ?? '').trim();
-  if (!s) return null;
-  if (s.startsWith('$')) return s;
-  const n = Number(s.replace(/,/g, ''));
-  return Number.isFinite(n) ? `$${n.toLocaleString()}` : s;
+function compButtonLabel() {
+  return `Add ${compSession?.kind === 'sold' ? 'sale' : 'rent'} comp`;
 }
 
 function compFactNumber(value) {
@@ -879,7 +923,46 @@ function handleCompCapture(extract, factsFn) {
   };
 }
 
-/** Builds or updates the always-visible "what am I comping against" strip. The banner is
+/**
+ * Whether anything on this page can actually be added to the running comp session:
+ * 'fits', 'no-fit' (real listings, none of them eligible) or 'unknown' (nothing to judge
+ * yet). This asks actionForListing -- the same policy that decides whether a card gets a
+ * button -- rather than classifying the page itself. Classifying was the earlier attempt
+ * and it under-reported: only some adapters implement listingStatusFromCard, so a card
+ * whose extraction came back empty scored 'unknown' and the wrong-page warning never
+ * fired even though every button on the page had been suppressed.
+ *
+ * Injectability, not extraction, is what counts a card here: adapters treat a card
+ * without its link as not-yet-injectable, so loading skeletons cannot momentarily read
+ * as a page full of ineligible listings and flash the warning on a correct page.
+ */
+function compPageFit() {
+  if (!site || !compSession) return 'unknown';
+  try {
+    if (site.isDetailPage?.()) {
+      const houseData = site.extractFromDetailPage?.() ?? null;
+      if (!houseData) return 'unknown';
+      const status = listingStatus({ detail: true, houseData });
+      return actionForListing(status, compSession) === 'none' ? 'no-fit' : 'fits';
+    }
+    let listings = 0;
+    for (const card of site.findCardElements?.() ?? []) {
+      if (site.isInjectableCard?.(card) === false) continue;
+      listings += 1;
+      const houseData = site.extractFromCard?.(card) ?? null;
+      const facts = site.compFacts?.(card) ?? null;
+      const status = listingStatus({ cardEl: card, houseData, facts });
+      if (actionForListing(status, compSession) !== 'none') return 'fits';
+    }
+    return listings > 0 ? 'no-fit' : 'unknown';
+  } catch {
+    // Site markup may be between SPA states. The next process pass will retry.
+    return 'unknown';
+  }
+}
+
+/** Builds or updates the always-visible comp-mode strip. The matching property is outlined
+ *  in the side panel, so this page-level indicator can stay deliberately brief. The banner is
  *  the stand-in for a map pin (see docs/comp-workflow.md §5); Done is deliberately the
  *  only way to dismiss it, because a separate close-X would leave the tab in comp mode
  *  with no visible indication that every "Analyze"-looking click still adds a comp. */
@@ -890,15 +973,11 @@ function ensureCompBanner() {
     return;
   }
 
-  const { subject, kind } = compSession;
-  const unitLabel = compSession.unitGroup
-    ? (compSession.unitGroup.label || `${compSession.unitGroup.beds}bd/${compSession.unitGroup.baths}ba unit`)
-    : null;
-  const factsText = [subject?.beds && `${subject.beds}bd`, subject?.baths && `${subject.baths}ba`]
-    .filter(Boolean).join('/');
-  const sqftText = subject?.sqft && Number(subject.sqft) > 0
-    ? `${Number(subject.sqft).toLocaleString()} sqft`
-    : null;
+  const { kind } = compSession;
+  // The worker's post-navigation handoff can reach us at document_start, before a body
+  // exists. Throwing here would escape refreshSavedHouseKeys and strand the tab in comp
+  // mode with neither buttons nor the banner that exits it.
+  if (!document.body) return;
 
   if (!banner) {
     banner = document.createElement('div');
@@ -906,24 +985,39 @@ function ensureCompBanner() {
     banner.dataset.sidecar = '1';
     document.body.appendChild(banner);
   }
-  banner.innerHTML = '';
-
   const text = document.createElement('span');
   text.dataset.sidecar = '1';
-  text.textContent = [
-    `Adding ${kind === 'sold' ? 'sale' : 'rent'} comps for ${compSubjectStreet()}`,
-    unitLabel,
-    displayCompPrice(subject?.price),
-    factsText || null,
-    sqftText
-  ].filter(Boolean).join(' — ');
+  const wrongPage = compPageFit() === 'no-fit';
+  const bannerText = wrongPage
+    ? (kind === 'rent'
+        ? 'Rent comp mode — no rentals on this page'
+        : 'Sale comp mode — no sale listings on this page')
+    : 'Looking for comps';
+  const doneLabel = wrongPage ? 'Exit comp mode' : 'Done';
+  const renderSignature = JSON.stringify([bannerText, doneLabel, wrongPage]);
+  if (banner.dataset.sidecarRenderSignature === renderSignature) return;
+  banner.innerHTML = '';
+  banner.dataset.sidecarRenderSignature = renderSignature;
+  // toggleAttribute only produces an empty value. Keep the explicit "1" because the
+  // warning selector deliberately distinguishes this state from the normal comp strip.
+  if (wrongPage) banner.dataset.sidecarContextWarning = '1';
+  else delete banner.dataset.sidecarContextWarning;
+  banner.setAttribute('role', wrongPage ? 'alert' : 'status');
+  banner.setAttribute('aria-live', wrongPage ? 'assertive' : 'polite');
+  banner.setAttribute(
+    'aria-label',
+    wrongPage
+      ? bannerText
+      : `Looking for ${kind === 'sold' ? 'sale' : 'rent'} comps for ${compSubjectStreet()}`
+  );
+  text.textContent = bannerText;
   banner.appendChild(text);
 
   const done = document.createElement('button');
   done.type = 'button';
   done.dataset.sidecar = '1';
   done.id = 'sidecar-comp-banner-done';
-  done.textContent = 'Done';
+  done.textContent = doneLabel;
   done.addEventListener('click', () => {
     chrome.runtime.sendMessage({ action: 'endCompSession' }, () => { void chrome.runtime.lastError; });
   });
@@ -1123,7 +1217,7 @@ function ensureCalculatorOnDetailPage(houseData) {
         ),
         {
           className: site.detailButtonClassName,
-          label: 'Add as comp',
+          label: compButtonLabel(),
           ariaLabel: compCardAriaLabel(),
           comp: true,
           invalidReason: compIssue,
@@ -1151,7 +1245,11 @@ function enrichTrackedHouseFromDetail(houseData) {
   detailEnrichmentInFlight = signature;
   chrome.runtime.sendMessage({ action: 'enrichHouseFromPage', house: houseData }, (response) => {
     void chrome.runtime.lastError;
-    if (response?.ok) lastDetailEnrichmentSignature = signature;
+    // Cache only after the house actually exists. A pre-save attempt receives ok:true with
+    // tracked:false; remembering that response used to suppress the automatic retry after
+    // the user added the property. A partial tracked response is safe to cache because the
+    // signature changes as Zillow lazy-loads additional facts.
+    if (response?.tracked) lastDetailEnrichmentSignature = signature;
     if (detailEnrichmentInFlight === signature) detailEnrichmentInFlight = null;
   });
 }
@@ -1161,6 +1259,7 @@ let lastCleanedUrl = null;
 
 const processPage = () => {
   if (!site || !calculatorIdentityReady) return;
+  ensureCompBanner();
   updateMapPinOcclusion();
   scheduleMapReconcile();
   backfillVisibleMapCoordinates();
@@ -1731,6 +1830,7 @@ const init = () => {
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local') return;
     if ('compSession' in changes) refreshCompSession();
+    if ('demoGuide' in changes) refreshSavedHouseKeys();
     if ('mapVisibility' in changes || 'showHousesOnMap' in changes) refreshMapVisibility();
     if ('storedHouses' in changes) {
       refreshStoredHousesForMap();

@@ -421,6 +421,12 @@ var ZillowAdapter = (function () {
       sourceLabel: latestWithTax || summaryAnnual !== null
         ? 'Zillow public tax history'
         : 'Zillow payment estimate',
+      annualSourceLabel: latestWithTax || summaryAnnual !== null
+        ? 'Zillow public tax history'
+        : null,
+      estimatedSourceLabel: estimatedMonthlyAmount !== null
+        ? 'Zillow payment estimate'
+        : null,
       history: history.slice(0, 10)
     };
   }

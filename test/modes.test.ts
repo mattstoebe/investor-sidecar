@@ -168,6 +168,60 @@ describe('analyzeStoredHouse', () => {
     const result = analyzeStoredHouse({ price: 'N/A', hoa: 0, sqft: null, localParams: undefined }, globals);
     expect(result.ok).toBe(false);
   });
+
+  it('keeps site estimates and paid history out of the projected tax by default', () => {
+    const estimated = analyzeStoredHouse({
+      ...stored(),
+      details: { tax: { annualAmount: 1200, estimatedMonthlyAmount: 900 } }
+    }, globals);
+    expect(estimated.ok).toBe(true);
+    if (estimated.ok && estimated.analysis.mode === 'rental') {
+      expect(estimated.analysis.detail.propertyTax).toBeCloseTo(333.33, 2);
+    }
+
+    const paidOnly = analyzeStoredHouse({
+      ...stored(),
+      details: { tax: { annualAmount: 1200 } }
+    }, globals);
+    expect(paidOnly.ok).toBe(true);
+    if (paidOnly.ok && paidOnly.analysis.mode === 'rental') {
+      expect(paidOnly.analysis.detail.propertyTax).toBeCloseTo(333.33, 2);
+    }
+  });
+
+  it('uses a selected paid-tax year only when history is explicitly opted into', () => {
+    const result = analyzeStoredHouse({
+      ...stored({ taxValueSource: 'history', taxHistoryYear: 2023 }),
+      details: { tax: { history: [
+        { year: 2024, annualAmount: 1600, assessedValue: 45000 },
+        { year: 2023, annualAmount: 1500, assessedValue: 43000 }
+      ] } }
+    }, globals);
+    expect(result.ok).toBe(true);
+    if (result.ok && result.analysis.mode === 'rental') {
+      expect(result.analysis.detail.propertyTax).toBe(125);
+    }
+  });
+
+  it('passes every stored BRRRR refinance override through the shared adapter', () => {
+    const result = analyzeStoredHouse(stored({
+      mode: 'brrrr',
+      sliderValue: 3200,
+      arv: 550000,
+      rehabBudget: 40000,
+      refiLtv: 50,
+      refiRate: 2,
+      refiCostRate: 0,
+      seasoningMonths: 0
+    }), globals);
+
+    expect(result.ok).toBe(true);
+    if (!result.ok || result.analysis.mode !== 'brrrr') return;
+    expect(result.analysis.detail.newLoan).toBe(275000);
+    expect(result.analysis.detail.refiCosts).toBe(0);
+    expect(result.analysis.detail.seasoningMonths).toBe(0);
+    expect(result.analysis.detail.postRefiPayment).toBeCloseTo(1016.47, 1);
+  });
 });
 
 describe('stored unit rents', () => {

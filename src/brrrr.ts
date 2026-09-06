@@ -106,6 +106,12 @@ export function analyzeBrrrr(
   if (!Number.isFinite(inputs.refiRate) || inputs.refiRate < 0) {
     return { ok: false, reason: 'Refinance rate must be zero or greater.' };
   }
+  if (!Number.isFinite(inputs.refiCostRate) || inputs.refiCostRate < 0) {
+    return { ok: false, reason: 'Refinance costs must be zero or greater.' };
+  }
+  if (!Number.isFinite(inputs.seasoningMonths) || inputs.seasoningMonths < 0) {
+    return { ok: false, reason: 'Seasoning period must be zero months or greater.' };
+  }
 
   try {
     // --- Phase A: buy and fix -------------------------------------------------------------
@@ -120,16 +126,19 @@ export function analyzeBrrrr(
     const monthlyHoldingCost = monthlyInterest + holdTax + holdInsurance + hoa;
 
     const acquisitionCosts = params.price * params.closingCostRate / 100;
-    const holdingCosts = monthlyHoldingCost * inputs.holdMonths;
+    // The acquisition note is modeled as interest-only. Seasoning is an additional month of
+    // ownership before the refinance, so it carries the same tax, insurance, HOA and interest.
+    const acquisitionMonths = inputs.holdMonths + inputs.seasoningMonths;
+    const holdingCosts = monthlyHoldingCost * acquisitionMonths;
     const phaseACashInvested =
       params.downPayment + inputs.rehabBudget + acquisitionCosts + holdingCosts
       + params.additionalCashInvestment;
 
     // --- The refinance --------------------------------------------------------------------
     const newLoan = inputs.arv * inputs.refiLtv / 100;
-    // Seasoning is the wait a lender imposes before lending against the improved value, so it
-    // is time the original loan keeps amortizing -- and time the holding costs already covered.
-    const originalLoanPayoff = original.getBalanceAtMonth(inputs.holdMonths + inputs.seasoningMonths);
+    // Interest-only carry does not create principal paydown. Reducing this balance as though the
+    // borrower also made an amortizing payment would create equity without counting its cash cost.
+    const originalLoanPayoff = originalLoan;
     const refiCosts = newLoan * inputs.refiCostRate / 100;
     const cashOut = newLoan - originalLoanPayoff - refiCosts;
     const cashLeftInDeal = phaseACashInvested - cashOut;

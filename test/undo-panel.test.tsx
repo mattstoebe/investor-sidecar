@@ -25,12 +25,17 @@ const sent = (action: string) =>
     .map(([msg]) => msg as { action?: string; address?: string })
     .filter((msg) => msg?.action === action);
 
+const removeProperty = () => {
+  fireEvent.click(screen.getByLabelText('More property actions'));
+  fireEvent.click(screen.getByRole('menuitem', { name: 'Remove property' }));
+};
+
 describe('removing a house', () => {
   it('names the house so the worker can label the undo', async () => {
     vi.mocked(chrome.runtime.sendMessage).mockResolvedValue({ ok: true });
     render(<HouseCard house={house()} globalParams={globalParams} />);
 
-    fireEvent.click(screen.getByLabelText('Remove house'));
+    removeProperty();
 
     const removals = sent('removeHouse');
     expect(removals).toHaveLength(1);
@@ -42,7 +47,7 @@ describe('removing a house', () => {
     const onRemoved = vi.fn();
     render(<HouseCard house={house()} globalParams={globalParams} onRemoved={onRemoved} />);
 
-    fireEvent.click(screen.getByLabelText('Remove house'));
+    removeProperty();
     expect(onRemoved).toHaveBeenCalledWith('123 Example St, Fort Worth, TX 76179');
   });
 
@@ -50,7 +55,7 @@ describe('removing a house', () => {
   it('removes without a listener attached', () => {
     vi.mocked(chrome.runtime.sendMessage).mockResolvedValue({ ok: true });
     render(<HouseCard house={house()} globalParams={globalParams} />);
-    expect(() => fireEvent.click(screen.getByLabelText('Remove house'))).not.toThrow();
+    expect(removeProperty).not.toThrow();
   });
 });
 
@@ -127,7 +132,7 @@ describe('the panel end to end', () => {
   it('offers to undo a removal, and asks the worker to do it', async () => {
     const { broadcast } = await renderPanel();
 
-    fireEvent.click(screen.getByLabelText('Remove house'));
+    removeProperty();
     await broadcast({ depth: 1, label: 'Removed 123 Example St' }, []);
 
     const toast = await screen.findByTestId('undo-toast');
@@ -145,7 +150,7 @@ describe('the panel end to end', () => {
   it('withholds the offer once the log is empty', async () => {
     const { broadcast } = await renderPanel();
 
-    fireEvent.click(screen.getByLabelText('Remove house'));
+    removeProperty();
     await broadcast({ depth: 0, label: null }, []);
 
     expect(screen.queryByTestId('undo-toast')).not.toBeInTheDocument();

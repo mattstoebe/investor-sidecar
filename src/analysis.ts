@@ -139,6 +139,8 @@ export interface AnalysisOverrides {
   downPaymentMode?: DownPaymentMode | null;
   downPaymentDollars?: number | null;
   interestRate?: number | null;
+  closingCostRate?: number | null;
+  pmiRate?: number | null;
   propertyTaxRate?: number | null;
   additionalCashInvestment?: number | null;
   monthlyRent?: number | null;
@@ -246,10 +248,12 @@ export function resolveParams(
   const interestRate = overrides.interestRate ?? globals.interestRate;
 
   const propertyTaxRate = resolveRate(overrides.propertyTaxRate, globals.propertyTaxRate);
-  const hasPageAnnualTax = pageAnnualPropertyTax !== null && pageAnnualPropertyTax !== undefined;
+  const hasPropertyTaxRate = overrides.propertyTaxRate !== null && overrides.propertyTaxRate !== undefined
+    || globals.propertyTaxRate !== null && globals.propertyTaxRate !== undefined;
   const annualTaxNumber = Number(pageAnnualPropertyTax);
+  const hasPageAnnualTax = pageAnnualPropertyTax !== null && pageAnnualPropertyTax !== undefined
+    && Number.isFinite(annualTaxNumber) && annualTaxNumber > 0;
   const annualPropertyTax = !propertyTaxRate.overridden && hasPageAnnualTax
-    && Number.isFinite(annualTaxNumber) && annualTaxNumber >= 0
     ? annualTaxNumber
     : null;
   const vacancyRate = resolveRate(overrides.vacancyRate, globals.vacancyRate);
@@ -264,6 +268,16 @@ export function resolveParams(
     if (!Number.isFinite(rate.value) || rate.value < 0) {
       return { ok: false, reason: `${RATE_LABELS[name]} must be zero or greater.` };
     }
+    if ((name === 'vacancyRate' || name === 'managementRate') && rate.value > 100) {
+      return { ok: false, reason: `${RATE_LABELS[name]} must be 100% or less.` };
+    }
+  }
+
+  if (!hasPageAnnualTax && !hasPropertyTaxRate) {
+    return {
+      ok: false,
+      reason: 'No post-sale property-tax estimate is available. Enter a property tax rate under Expenses.'
+    };
   }
 
   if (downPaymentMode === 'percent' && (!Number.isFinite(requestedPercent) || requestedPercent < 0)) {
@@ -286,8 +300,8 @@ export function resolveParams(
   const downPaymentPercent = effectiveDownPaymentPercent;
 
   const monthlyHOA = Number.isFinite(Number(hoaMonthly)) ? Number(hoaMonthly) : 0;
-  const closingCostRate = globals.closingCostRate ?? 0;
-  const pmiRate = globals.pmiRate ?? 0;
+  const closingCostRate = overrides.closingCostRate ?? globals.closingCostRate ?? 0;
+  const pmiRate = overrides.pmiRate ?? globals.pmiRate ?? 0;
 
   return {
     ok: true,

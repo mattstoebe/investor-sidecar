@@ -2,6 +2,12 @@ import { parseMoney } from './analysis';
 import { resolveMode } from './modes';
 import type { Comp, GlobalParameters, House } from './types';
 import { grossUnitRent, rentUnitGroupLabel } from './unit-rents';
+import { migrateTaxValueSource, paidTaxHistoryOptions } from './listing-tax';
+import {
+  extractAddressZip,
+  propertyTaxBaselineFor
+} from './property-tax-baselines';
+import type { PropertyTaxBaselines } from './property-tax-baselines';
 
 export interface FormulaCell {
   formula: string;
@@ -103,8 +109,11 @@ const columnName = (index: number): string => {
 const H = [
   'House Key', 'Address', 'Source', 'Property URL', 'Strategy', 'Enriched At',
   'Listing Status', 'Property Type', 'Year Built', 'Beds', 'Baths', 'Square Feet',
-  'Lot Size Sq Ft', 'HOA Monthly', 'Tax Year', 'Reported Annual Tax',
-  'Tax Assessed Value', 'Estimated Monthly Tax', 'Tax Source', 'Tax History',
+  'Lot Size Sq Ft', 'HOA Monthly', 'ZIP Code', 'Underwriting Tax Baseline %',
+  'Underwriting Tax Geography', 'Underwriting Tax Candidates', 'Underwriting Tax Source', 'Tax Year', 'Paid Annual Tax',
+  'Tax Assessed Value', 'Estimated Post-sale Annual Tax', 'Estimated Post-sale Monthly Tax',
+  'Tax Basis', 'Selected Paid Tax Year',
+  'Paid Tax Source', 'Estimated Tax Source', 'Tax History',
   'MLS ID', 'Brokerage', 'Latitude', 'Longitude', 'Description', 'Other Listing Facts',
   'Purchase Price', 'Monthly Rent', 'Down Payment Mode', 'Down Payment Input', 'Interest Rate %',
   'Tax Rate Override %', 'Global Tax Rate %', 'Vacancy %', 'Maintenance %', 'CapEx %',
@@ -159,7 +168,9 @@ function houseFormulaRow(row: number): FormulaCell[] {
   const interest = r('Interest Rate %');
   const taxOverride = r('Tax Rate Override %');
   const globalTax = r('Global Tax Rate %');
-  const pageTax = r('Reported Annual Tax');
+  const zipTax = r('Underwriting Tax Baseline %');
+  const paidAnnualTax = r('Paid Annual Tax');
+  const taxBasis = r('Tax Basis');
   const vacancy = r('Vacancy %');
   const maintenance = r('Maintenance %');
   const capex = r('CapEx %');
@@ -203,7 +214,7 @@ function houseFormulaRow(row: number): FormulaCell[] {
   const strategy = r('Strategy');
 
   return [
-    formula(`=IF(${taxOverride}<>"",${price}*${taxOverride}/100,IF(${pageTax}<>"",${pageTax},${price}*${globalTax}/100))`, '$#,##0'),
+    formula(`=IF(${taxBasis}="Paid history",IF(${paidAnnualTax}="","",${paidAnnualTax}),IF(${taxBasis}="Underwriting estimate",IF(${taxOverride}<>"",${price}*${taxOverride}/100,IF(${zipTax}="","",${price}*${zipTax}/100)),IF(${taxBasis}="Manual rate",IF(${taxOverride}<>"",${price}*${taxOverride}/100,IF(${globalTax}<>"",${price}*${globalTax}/100,"")),"")))`, '$#,##0'),
     formula(`=MIN(IF(${downMode}="Dollars",${downInput},${price}*${downInput}/100),${price})`, '$#,##0'),
     formula(`=MAX(${price}-${down},0)`, '$#,##0'),
     formula(`=IF(${loan}=0,0,IF(${interest}=0,${loan}/360,-PMT(${interest}/1200,360,${loan})))`, '$#,##0.00'),
@@ -240,7 +251,12 @@ function houseFormulaRow(row: number): FormulaCell[] {
   ];
 }
 
-function houseRow(house: House, globals: GlobalParameters, row: number): WorkbookCell[] {
+function houseRow(
+  house: House,
+  globals: GlobalParameters,
+  row: number,
+  taxBaselines: PropertyTaxBaselines
+): WorkbookCell[] {
   const details = house.details;
   const tax = details?.tax;
   const mode = resolveMode(house.localParams?.mode ?? null, globals.mode).value;
@@ -258,6 +274,18 @@ function houseRow(house: House, globals: GlobalParameters, row: number): Workboo
   const downPaymentInput = downPaymentMode === 'dollars'
     ? local?.downPaymentDollars ?? globals.downPaymentDollars
     : localOrGlobal(house, globals, 'percentDown', 'percentDown');
+  const taxSelection = migrateTaxValueSource(
+    local?.taxValueSource,
+    local?.propertyTaxRate,
+    house.apiTaxRate,
+    propertyTaxBaselineFor(house.address, taxBaselines)
+  );
+  const taxHistory = paidTaxHistoryOptions(tax);
+  const zipBaseline = propertyTaxBaselineFor(house.address, taxBaselines);
+  const selectedPaidTax = taxSelection === 'history' && local?.taxHistoryYear !== null
+    && local?.taxHistoryYear !== undefined
+    ? taxHistory.find((entry) => entry.year === local.taxHistoryYear)
+    : taxHistory[0];
   const base: WorkbookCell[] = [
     houseKey(house),
     hyperlink(house.address || '', house.url, `Open this property on ${house.source ?? 'the listing site'}`),
@@ -267,14 +295,40 @@ function houseRow(house: House, globals: GlobalParameters, row: number): Workboo
     details?.enrichedAt ? new Date(details.enrichedAt).toISOString() : '',
     details?.listingStatus ?? '', details?.propertyType ?? '', details?.yearBuilt ?? null,
     numberFromText(house.beds), numberFromText(house.baths), numberFromText(house.sqft),
-    details?.lotSizeSqft ?? null, house.hoa ?? 0, tax?.year ?? null,
-    tax?.annualAmount ?? null, tax?.assessedValue ?? null, tax?.estimatedMonthlyAmount ?? null,
-    tax?.sourceLabel ?? '', history, details?.mlsId ?? '', details?.brokerage ?? '',
+    details?.lotSizeSqft ?? null, house.hoa ?? 0,
+    extractAddressZip(house.address) ?? '',
+    zipBaseline ? zipBaseline.effectiveRate * 100 : null,
+    zipBaseline?.selectedEvidence?.geographyLabel ?? (zipBaseline ? `ZIP ${zipBaseline.zip}` : ''),
+    zipBaseline?.evidence?.map((evidence) =>
+      `${evidence.geographyLabel}: ${(evidence.effectiveRate * 100).toFixed(2)}% (${evidence.sourceLabel}, ${evidence.asOfLabel})`
+    ).join(' | ') ?? '',
+    zipBaseline?.selectedEvidence
+      ? hyperlink(`${zipBaseline.selectedEvidence.sourceLabel} ↗`, zipBaseline.selectedEvidence.sourceUrl,
+        zipBaseline.selectedEvidence.matchDetail)
+      : '',
+    selectedPaidTax?.year ?? tax?.year ?? null,
+    selectedPaidTax?.annualAmount ?? tax?.annualAmount ?? null, tax?.assessedValue ?? null, tax?.estimatedAnnualAmount ?? null,
+    tax?.estimatedMonthlyAmount ?? null,
+    taxSelection === 'history' ? 'Paid history'
+      : taxSelection === 'zip' ? 'Underwriting estimate'
+      : 'Manual rate',
+    selectedPaidTax?.year ?? null,
+    tax?.annualSourceLabel ?? (tax?.annualAmount !== null && tax?.annualAmount !== undefined
+      ? tax?.sourceLabel ?? '' : ''),
+    tax?.estimatedSourceLabel
+      ?? ((tax?.estimatedAnnualAmount !== null && tax?.estimatedAnnualAmount !== undefined)
+        || (tax?.estimatedMonthlyAmount !== null && tax?.estimatedMonthlyAmount !== undefined)
+        ? tax?.sourceLabel ?? '' : ''),
+    history, details?.mlsId ?? '', details?.brokerage ?? '',
     house.latitude, house.longitude, details?.description ?? '', facts,
     local?.price ?? parseMoney(house.price), monthlyRent,
     downPaymentMode === 'dollars' ? 'Dollars' : 'Percent', downPaymentInput,
-    localOrGlobal(house, globals, 'interestRate', 'interestRate'), local?.propertyTaxRate ?? null,
-    globals.propertyTaxRate ?? 0, localOrGlobal(house, globals, 'vacancyRate', 'vacancyRate'),
+    localOrGlobal(house, globals, 'interestRate', 'interestRate'),
+    taxSelection === 'zip'
+      ? local?.zipTaxRate ?? null
+      : typeof local?.propertyTaxRate === 'number' && local.propertyTaxRate !== house.apiTaxRate
+        ? local.propertyTaxRate : null,
+    globals.propertyTaxRate ?? null, localOrGlobal(house, globals, 'vacancyRate', 'vacancyRate'),
     localOrGlobal(house, globals, 'maintenanceRate', 'maintenanceRate'),
     localOrGlobal(house, globals, 'capExRate', 'capExRate'),
     localOrGlobal(house, globals, 'managementRate', 'managementRate'),
@@ -344,13 +398,18 @@ function compRow(house: House, comp: Comp, row: number): WorkbookCell[] {
 }
 
 const widthsFor = (headers: readonly string[]) => headers.map((header) => {
-  if (/URL|Description|Other Listing Facts|Tax History/i.test(header)) return 34;
+  if (/URL|Description|Other Listing Facts|Tax History|Tax Source/i.test(header)) return 34;
   if (/Address|Property Type|Primary Metric|Tax Source/i.test(header)) return 24;
   return Math.max(12, Math.min(20, header.length + 2));
 });
 
-export function buildWorkbook(houses: House[], globals: GlobalParameters): Workbook {
-  const houseRows = houses.map((house, index) => houseRow(house, globals, index + 2));
+export function buildWorkbook(
+  houses: House[],
+  globals: GlobalParameters,
+  taxBaselines: PropertyTaxBaselines = new Map()
+): Workbook {
+  const houseRows = houses.map((house, index) =>
+    houseRow(house, globals, index + 2, taxBaselines));
   const compRows: WorkbookCell[][] = [];
   for (const house of houses) {
     for (const comp of house.comps ?? []) {

@@ -5,6 +5,8 @@ import type { UnitRentConfig } from './unit-rents';
 
 export type PanelFontSize = 'compact' | 'standard' | 'large';
 export type ModeId = 'rental' | 'flip' | 'brrrr';
+/** `recommended` is retained only to migrate records saved before underwriting estimates became the default. */
+export type TaxValueSource = 'zip' | 'recommended' | 'rate' | 'history';
 
 export type ParamKey =
   | 'price'
@@ -47,14 +49,19 @@ export interface TaxHistoryEntry {
 }
 
 export interface ListingTaxDetails {
+  /** Most recent paid/reported annual tax, not a purchase-price estimate. */
   annualAmount?: number | null;
   year?: number | null;
   assessedValue?: number | null;
   landValue?: number | null;
   improvementValue?: number | null;
+  /** Forward-looking tax estimate shown by the site's payment calculator. */
+  estimatedAnnualAmount?: number | null;
   estimatedMonthlyAmount?: number | null;
   sourceKind?: 'public-history' | 'listing-reported' | 'payment-estimate';
   sourceLabel?: string;
+  annualSourceLabel?: string;
+  estimatedSourceLabel?: string;
   history?: TaxHistoryEntry[];
 }
 
@@ -103,6 +110,10 @@ export type StoredLocalParams = {
   mode?: ModeId | null;
   sliderValue?: number;
   rentValueSource?: RentValueSource;
+  taxValueSource?: TaxValueSource;
+  /** Editable per-house override for the matched underwriting baseline, expressed as a percent. */
+  zipTaxRate?: number | null;
+  taxHistoryYear?: number | null;
   unitRent?: UnitRentConfig | null;
   cardMetrics?: Partial<Record<ModeId, MetricKey[]>>;
   downPaymentMode?: DownPaymentMode | null;

@@ -1,6 +1,20 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { Fragment, useState, useEffect, useMemo, useCallback, useRef } from 'react'
+import type { ReactNode } from 'react';
+import {
+  HiOutlineChatBubbleBottomCenterText,
+  HiOutlineMoon,
+  HiOutlineSun,
+  HiOutlineSwatch
+} from 'react-icons/hi2';
 import type { DownPaymentMode } from './analysis';
-import { buildAnalysisReportExcelJs, buildAnalysisReportXlsx } from './report-workbook';
+import { downloadAnalysisReport } from './download-report';
+import { enrichmentTabRequest } from './enrichment';
+import {
+  EMPTY_PROPERTY_TAX_BASELINES,
+  loadPropertyTaxBaselines,
+  propertyTaxBaselineFor
+} from './property-tax-baselines';
+import type { PropertyTaxBaselines } from './property-tax-baselines';
 import {
   METRICS,
 } from './metrics';
@@ -17,7 +31,21 @@ import {
 } from './settings';
 import MetricSelects from './card/MetricSelects';
 import HouseCard from './card/HouseCard';
-import { SITE_NAMES } from './site-labels';
+import DemoGuide from './DemoGuide';
+import type { DemoGuideActions } from './DemoGuide';
+import {
+  DEMO_GUIDE_STORAGE_KEY,
+  completeDemoStep,
+  demoRentEvidenceFor,
+  demoSubjectFor,
+  deriveDemoGuideStep,
+  migrateDemoGuideState,
+  newDemoGuideState,
+  selectDemoSubject
+} from './demo-guide';
+import type { DemoCardTarget, DemoGuideState } from './demo-guide';
+import { SITE_NAMES, SITE_START_URLS } from './site-labels';
+import type { ListingSource } from './site-labels';
 import { houseKey } from './keys';
 import type {
   GlobalParameters,
@@ -56,6 +84,7 @@ const PANEL_FONT_PIXELS: Record<PanelFontSize, number> = {
 export const PRIVACY_CONSENT_VERSION = 1;
 const PRIVACY_CONSENT_KEY = 'privacyConsentVersion';
 const PRIVACY_POLICY_URL = 'https://mattstoebe.github.io/investor-sidecar/PRIVACY';
+const EMPTY_TAX_BASELINES: PropertyTaxBaselines = EMPTY_PROPERTY_TAX_BASELINES;
 
 type MapVisibilityState = { defaultVisible: boolean; exceptions: string[] };
 
@@ -230,12 +259,21 @@ export function UndoToast({ message, onUndo, onDismiss }: {
 export const NEWEST_FIRST_LABEL = 'Newest first';
 
 /** The metric a sort order ranks by, or null for houses that don't compute a real value for it (they sink to the bottom). */
-function sortMetric(house: House, order: SortOrder, globalParams: GlobalParameters): number | null {
+function sortMetric(
+  house: House,
+  order: SortOrder,
+  globalParams: GlobalParameters,
+  taxBaselines: PropertyTaxBaselines
+): number | null {
   if (order === 'newest') return null;
 
   // Through the mode seam, so a house saved under a different mode is ranked by that mode's
   // arithmetic rather than always as a rental.
-  const result = analyzeStoredHouse(house, globalParams);
+  const result = analyzeStoredHouse(
+    house,
+    globalParams,
+    propertyTaxBaselineFor(house.address, taxBaselines)
+  );
   if (!result.ok) return null;
 
   const mode = resolveMode(house.localParams?.mode ?? null, globalParams.mode).value;
@@ -265,14 +303,19 @@ export function sortableMetrics(houses: House[], globalParams: GlobalParameters)
   return (Object.keys(METRICS) as MetricKey[]).filter((key) => offered.has(key));
 }
 
-export function sortHouses(houses: House[], order: SortOrder, globalParams: GlobalParameters): House[] {
+export function sortHouses(
+  houses: House[],
+  order: SortOrder,
+  globalParams: GlobalParameters,
+  taxBaselines: PropertyTaxBaselines = EMPTY_TAX_BASELINES
+): House[] {
   const newestFirst = [...houses].reverse();
   if (order === 'newest') return newestFirst;
 
   // Houses without a computable value for this metric sink to the bottom rather
   // than being hidden -- a saved house should never disappear from the list.
   return newestFirst
-    .map((house) => ({ house, value: sortMetric(house, order, globalParams) }))
+    .map((house) => ({ house, value: sortMetric(house, order, globalParams, taxBaselines) }))
     .sort((a, b) => {
       if (a.value === null && b.value === null) return 0;
       if (a.value === null) return 1;
@@ -284,6 +327,7 @@ export function sortHouses(houses: House[], order: SortOrder, globalParams: Glob
 
 function InvestorSidecarPanel() {
   const [houses, setHouses] = useState<House[]>([]);
+  const [taxBaselines, setTaxBaselines] = useState<PropertyTaxBaselines>(EMPTY_TAX_BASELINES);
   const [globalParams, setGlobalParams] = useState<GlobalParameters>(DEFAULT_GLOBAL_PARAMETERS);
   const [sortOrder, setSortOrder] = useState<SortOrder>('newest');
   const [undoState, setUndoState] = useState<UndoSummary>({ depth: 0, label: null });
@@ -298,9 +342,19 @@ function InvestorSidecarPanel() {
   /** Set by a click on one of our pins on the site's own map; cleared a few seconds later
    *  so the ring is a flash, not a permanent marker. */
   const [highlightedHouseKey, setHighlightedHouseKey] = useState<string | null>(null);
+  /** The property receiving comps in the current browser session. This is persistent until
+   *  Done is clicked, unlike the short purple map-focus flash above. */
+  const [activeCompTargetKey, setActiveCompTargetKey] = useState<string | null>(null);
   /** How many saved-with-coordinates houses are currently pinned on the visible map, from
    *  the content script's own reconciliation -- null until one ever reports in. */
   const [mapStatus, setMapStatus] = useState<{ shown: number; total: number; missing: number } | null>(null);
+  const [demoGuide, setDemoGuide] = useState<DemoGuideState | null>(null);
+  const [demoOpenSection, setDemoOpenSection] = useState<string | null>(null);
+  const [demoSectionRequest, setDemoSectionRequest] = useState<{
+    id: number;
+    section: string;
+  } | null>(null);
+  const lastPositionedDemoSubject = useRef<string | null>(null);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -349,10 +403,16 @@ function InvestorSidecarPanel() {
   }, [requestUndo]);
 
   useEffect(() => {
+    let active = true;
+    loadPropertyTaxBaselines()
+      .then((loaded) => { if (active) setTaxBaselines(loaded); })
+      .catch((error) => console.error('Could not load property-tax underwriting baselines:', error));
+
     const loadData = async () => {
       try {
         const result = await chrome.storage.local.get([
-          'storedHouses', 'globalParams', 'mapVisibility', 'showHousesOnMap', 'sidecarNotices'
+          'storedHouses', 'globalParams', 'mapVisibility', 'showHousesOnMap', 'sidecarNotices',
+          DEMO_GUIDE_STORAGE_KEY, 'compSession'
         ]);
         if (result.storedHouses) {
           setHouses(result.storedHouses);
@@ -368,6 +428,11 @@ function InvestorSidecarPanel() {
         if (Array.isArray(result.sidecarNotices)) {
           setNotices(result.sidecarNotices);
         }
+        // The worker initializes clean installs on and upgrades off. Missing here is a
+        // conservative off so a panel racing an update cannot accidentally opt someone in.
+        setDemoGuide(migrateDemoGuideState(result[DEMO_GUIDE_STORAGE_KEY], false));
+        const storedCompTarget = (result.compSession as { targetKey?: unknown } | undefined)?.targetKey;
+        setActiveCompTargetKey(typeof storedCompTarget === 'string' ? storedCompTarget : null);
         const storedMapVisibility = result.mapVisibility as Partial<MapVisibilityState> | undefined;
         setMapVisibility({
           defaultVisible: typeof storedMapVisibility?.defaultVisible === 'boolean'
@@ -383,6 +448,15 @@ function InvestorSidecarPanel() {
     };
 
     loadData();
+
+    const storageListener = (
+      changes: Record<string, chrome.storage.StorageChange>,
+      areaName: string
+    ) => {
+      if (areaName !== 'local' || !changes.compSession) return;
+      const targetKey = (changes.compSession.newValue as { targetKey?: unknown } | undefined)?.targetKey;
+      setActiveCompTargetKey(typeof targetKey === 'string' ? targetKey : null);
+    };
 
     const messageListener = (message: unknown) => {
       if (
@@ -461,7 +535,12 @@ function InvestorSidecarPanel() {
     };
 
     chrome.runtime.onMessage.addListener(messageListener);
-    return () => chrome.runtime.onMessage.removeListener(messageListener);
+    chrome.storage.onChanged.addListener(storageListener);
+    return () => {
+      active = false;
+      chrome.runtime.onMessage.removeListener(messageListener);
+      chrome.storage.onChanged.removeListener(storageListener);
+    };
   }, []);
 
   useEffect(() => {
@@ -476,6 +555,35 @@ function InvestorSidecarPanel() {
     chrome.storage.local.set({ globalParams });
   }, [globalParams]);
 
+  useEffect(() => {
+    if (!demoGuide) return;
+    chrome.storage.local.set({ [DEMO_GUIDE_STORAGE_KEY]: demoGuide });
+  }, [demoGuide]);
+
+  // A first capture has only one possible subject, so let the real save complete the site handoff.
+  // A fresh restart remains an explicit choice, even when only one house is saved.
+  useEffect(() => {
+    if (!demoGuide?.enabled || demoGuide.status !== 'in-progress'
+        || demoGuide.activeSubjectKey || houses.length !== 1) return;
+    setDemoGuide((current) => current
+      ? selectDemoSubject(current, houseKey(houses[0]))
+      : current);
+  }, [demoGuide?.activeSubjectKey, demoGuide?.enabled, demoGuide?.status, houses]);
+
+  useEffect(() => {
+    if (!demoGuide?.activeSubjectKey) return;
+    if (houses.some((house) => houseKey(house) === demoGuide.activeSubjectKey)) return;
+    setDemoOpenSection(null);
+    setDemoGuide((current) => current ? {
+      ...current,
+      activeSubjectKey: null,
+      completedStepIds: [],
+      manualRentPathChosen: false,
+      status: 'in-progress',
+      completedAt: null
+    } : current);
+  }, [demoGuide?.activeSubjectKey, houses]);
+
   const highlightMapHouse = useCallback((key: string | null) => {
     chrome.runtime.sendMessage({ action: 'highlightMapHouse', key }).catch(() => {});
   }, []);
@@ -486,6 +594,176 @@ function InvestorSidecarPanel() {
     return excepted ? !mapVisibility.defaultVisible : mapVisibility.defaultVisible;
   }, [mapExceptions, mapVisibility.defaultVisible]);
   const visibleHouseCount = houses.filter(houseIsVisible).length;
+
+  const demoSubject = useMemo(
+    () => demoGuide ? demoSubjectFor(houses, demoGuide) : null,
+    [demoGuide, houses]
+  );
+  useEffect(() => {
+    const key = demoGuide?.enabled ? demoGuide.activeSubjectKey : null;
+    if (!key) {
+      lastPositionedDemoSubject.current = null;
+      return;
+    }
+    if (key === lastPositionedDemoSubject.current) return;
+    lastPositionedDemoSubject.current = key;
+    const guide = document.querySelector<HTMLElement>('[data-testid="demo-guide-card"]');
+    guide?.scrollIntoView?.({
+      behavior: window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth',
+      block: 'center'
+    });
+  }, [demoGuide?.activeSubjectKey, demoGuide?.enabled]);
+  const demoEvidence = useMemo(() => demoRentEvidenceFor(demoSubject), [demoSubject]);
+  const demoAnalysis = useMemo(() => {
+    if (!demoSubject) return { ready: false, reason: null as string | null };
+    const mode = resolveMode(demoSubject.localParams?.mode ?? null, globalParams.mode).value;
+    const missing = missingRequirement(mode, storedOverrides(demoSubject));
+    if (missing) {
+      return {
+        ready: false,
+        reason: missing === 'monthlyRent'
+          ? 'Enter the working monthly rent before calculating returns.'
+          : missing === 'arv'
+            ? 'Enter an after-repair value before calculating returns.'
+            : 'Enter the remaining required input before calculating returns.'
+      };
+    }
+    const result = analyzeStoredHouse(
+      demoSubject,
+      globalParams,
+      propertyTaxBaselineFor(demoSubject.address, taxBaselines)
+    );
+    return result.ok ? { ready: true, reason: null } : { ready: false, reason: result.reason };
+  }, [demoSubject, globalParams, taxBaselines]);
+  const derivedDemoStep = demoGuide ? deriveDemoGuideStep(demoGuide, {
+    houses,
+    subject: demoSubject,
+    globalParams,
+    openSection: demoOpenSection,
+    analysisReady: demoAnalysis.ready
+  }) : null;
+  const demoStep = derivedDemoStep;
+  const demoTarget: DemoCardTarget | null = !demoGuide?.enabled || !demoStep
+    ? null
+    : demoStep === 'complete-details'
+      ? 'listing-details'
+      : demoStep === 'choose-strategy'
+      ? 'mode'
+      : demoStep === 'review-assumptions'
+        ? 'assumptions'
+      : demoStep === 'open-rent' || demoStep === 'review-rent'
+        ? 'rent'
+        : demoStep === 'capture-comps'
+          ? 'rent-comps'
+          : demoStep === 'resolve-analysis'
+            ? 'analysis-issue'
+            : demoStep === 'review-results'
+              ? 'metrics'
+              : null;
+
+  const requestDemoSection = useCallback((section: string) => {
+    setDemoSectionRequest((current) => ({ id: (current?.id ?? 0) + 1, section }));
+  }, []);
+
+  const chooseDemoSubject = useCallback((key: string) => {
+    setDemoOpenSection(null);
+    setDemoSectionRequest(null);
+    setDemoGuide((current) => current ? selectDemoSubject(current, key) : current);
+  }, []);
+
+  const openDemoSite = useCallback((source: ListingSource) => {
+    if (!demoGuide) return;
+    const next: DemoGuideState = {
+      ...demoGuide,
+      entrySource: source,
+      status: 'in-progress',
+      startedAt: demoGuide.startedAt ?? Date.now()
+    };
+    setDemoGuide(next);
+    // Start persistence before opening the tab so its content script sees the chosen source.
+    void chrome.storage.local.set({ [DEMO_GUIDE_STORAGE_KEY]: next });
+    window.open(SITE_START_URLS[source], '_blank', 'noopener,noreferrer');
+  }, [demoGuide]);
+
+  const chooseAnotherDemoSite = useCallback(() => {
+    setDemoGuide((current) => current ? { ...current, entrySource: null } : current);
+  }, []);
+
+  const exportSingleHouse = useCallback(
+    (house: House) => downloadAnalysisReport([house], globalParams, house.address),
+    [globalParams]
+  );
+
+  const demoActions = useMemo<DemoGuideActions>(() => ({
+    toggle: (enabled) => {
+      if (enabled) {
+        setDemoOpenSection(null);
+        setDemoSectionRequest(null);
+      }
+      setDemoGuide((current) => {
+        if (!current) return current;
+        // Finishing is a clean boundary. Turning the switch back on starts a fresh
+        // walkthrough at subject selection instead of silently resuming the old house.
+        if (enabled && current.status === 'complete') return newDemoGuideState(true);
+        return { ...current, enabled };
+      });
+    },
+    openSite: openDemoSite,
+    chooseAnotherSite: chooseAnotherDemoSite,
+    chooseSubject: chooseDemoSubject,
+    completeDetails: () => {
+      if (!demoSubject) return;
+      const request = enrichmentTabRequest(demoSubject.url, demoSubject.source, demoSubject.propertyID);
+      if (request) chrome.runtime.sendMessage(request, () => { void chrome.runtime.lastError; });
+      else window.open(demoSubject.url, '_blank');
+    },
+    switchToRental: () => {
+      if (!demoSubject) return;
+      chrome.runtime.sendMessage({
+        action: 'updateLocalParams',
+        propertyID: demoSubject.propertyID,
+        source: demoSubject.source,
+        writer: 'demo-guide',
+        localParams: { mode: 'rental' }
+      }).catch(() => {});
+    },
+    openAssumptions: (section) => requestDemoSection(section),
+    confirmAssumptions: () => setDemoGuide((current) => current
+      ? completeDemoStep(current, 'assumptions-review') : current),
+    openRent: () => requestDemoSection('rent'),
+    acceptRentEvidence: () => setDemoGuide((current) => current
+      ? completeDemoStep(current, 'rent-evidence') : current),
+    chooseManualRent: () => {
+      setDemoGuide((current) => current ? {
+        ...completeDemoStep(current, 'rent-evidence'),
+        manualRentPathChosen: true
+      } : current);
+      requestDemoSection('rent');
+    },
+    confirmRent: () => {
+      if (demoEvidence.workingRent <= 0) return;
+      setDemoGuide((current) => current ? completeDemoStep(current, 'rent-review') : current);
+    },
+    openAnalysisIssue: () => {
+      const issue = demoAnalysis.reason?.toLowerCase() ?? '';
+      requestDemoSection(issue.includes('tax') ? 'expenses' : issue.includes('rent') ? 'rent' : 'purchase');
+    },
+    reviewResult: () => setDemoGuide((current) => current
+      ? completeDemoStep(current, 'result-review') : current),
+    exportResult: () => {
+      if (demoSubject) void exportSingleHouse(demoSubject);
+    },
+    finish: () => setDemoGuide((current) => current ? { ...current, enabled: false } : current),
+    analyzeAnother: () => {
+      setDemoOpenSection(null);
+      setDemoSectionRequest(null);
+      setDemoGuide(() => ({
+        ...newDemoGuideState(true),
+        status: 'in-progress'
+      }));
+    }
+  }), [chooseAnotherDemoSite, chooseDemoSubject, demoAnalysis.reason,
+    demoEvidence.workingRent, demoSubject, exportSingleHouse, openDemoSite, requestDemoSection]);
 
   const toggleHouseOnMap = useCallback(async (house: House) => {
     if (!houseHasMapCoordinates(house)) return;
@@ -511,13 +789,31 @@ function InvestorSidecarPanel() {
   }, []);
   const dismissSuccessNotice = useCallback(() => setSuccessNotice(null), []);
 
+  const demoGuideCard = demoGuide && demoStep ? (
+    <DemoGuide
+      state={demoGuide}
+      step={demoStep}
+      houses={houses}
+      subject={demoSubject}
+      evidence={demoEvidence}
+      analysisReason={demoAnalysis.reason}
+      actions={demoActions}
+    />
+  ) : null;
+
   return (
-    <div className={`min-h-screen p-4 ${globalParams.isDarkMode ? 'dark bg-gray-900' : 'bg-gray-100'}`}>
-      <Title />
+    <div className={`min-h-screen p-3 sm:p-4 ${globalParams.isDarkMode ? 'dark bg-gray-900' : 'bg-gray-100'}`}>
+      <Title
+        demoGuide={demoGuide}
+        onDemoToggle={demoActions.toggle}
+        parameters={globalParams}
+        setParameters={setGlobalParams}
+      />
       <ParametersSelector 
         parameters={globalParams} 
         setParameters={setGlobalParams}
       />
+      {!demoSubject && demoGuideCard}
       <NoticeCenter
         notices={notices}
         onDismiss={dismissNotice}
@@ -577,21 +873,38 @@ function InvestorSidecarPanel() {
       )}
       <div id="houseCardContainer" className="space-y-4">
         {houses.length > 0 ? (
-          sortHouses(houses, sortOrder, globalParams).map(house => (
-            <HouseCard
-              key={houseKey(house)}
+          sortHouses(houses, sortOrder, globalParams, taxBaselines).map(house => {
+            const isDemoSubject = Boolean(demoSubject && houseKey(house) === houseKey(demoSubject));
+            return (
+            <Fragment key={houseKey(house)}>
+              {isDemoSubject && demoGuideCard}
+              <HouseCard
               house={house}
               globalParams={globalParams}
+              taxBaseline={propertyTaxBaselineFor(house.address, taxBaselines)}
               onRemoved={(address) => setToast(`Removed ${address}`)}
               onModeChanged={(label) => setToast(`Switched to ${label}`)}
               onShowOnMap={toggleHouseOnMap}
               onMapHighlight={highlightMapHouse}
+              onExport={exportSingleHouse}
               mapVisible={houseIsVisible(house)}
               highlighted={highlightedHouseKey === houseKey(house)}
-            />
-          ))
+              compTargeted={activeCompTargetKey === houseKey(house)}
+              demoTarget={demoGuide?.enabled && isDemoSubject
+                ? demoTarget : null}
+              demoSectionRequest={demoGuide?.enabled && isDemoSubject
+                ? demoSectionRequest : null}
+              onSectionChanged={(section) => {
+                if (demoSubject && houseKey(house) === houseKey(demoSubject)) setDemoOpenSection(section);
+              }}
+              />
+            </Fragment>
+            );
+          })
         ) : (
-          <p className="text-gray-600 dark:text-gray-400">No houses selected. Add a house to see details here.</p>
+          <p className="text-sm text-gray-600 dark:text-gray-400">
+            No properties yet. Add one from a supported listing to begin your analysis.
+          </p>
         )}
       </div>
       {/* Suppressed once the log is empty: the worker drops entries it can no longer apply, so
@@ -603,128 +916,75 @@ function InvestorSidecarPanel() {
   );
 }
 
-function Title() {
-  const [exportState, setExportState] = useState<'idle' | 'exporting' | 'error'>('idle');
-
-  const exportToExcel = () => {
-    setExportState('exporting');
-    chrome.storage.local.get(['storedHouses', 'globalParams'], async (result) => {
-      try {
-        const houses: House[] = result.storedHouses || [];
-        // Same migration as the panel's load path, so an export can't compute against
-        // assumptions the cards aren't using.
-        const globalParams: GlobalParameters = migrateGlobalParams(result.globalParams || {});
-
-        if (houses.length === 0) {
-          setExportState('idle');
-          return;
-        }
-
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, -5);
-
-        // Spreadsheet dependencies are loaded only when the user exports. ExcelJS is the
-        // final writer because the legacy SheetJS community writer drops authored styles.
-        const [{ utils: XLSXUtils }, ExcelJS] = await Promise.all([
-          import('xlsx'),
-          import('exceljs')
-        ]);
-        const model = buildAnalysisReportXlsx(XLSXUtils, houses, globalParams);
-        const workbook = buildAnalysisReportExcelJs(ExcelJS, XLSXUtils, model);
-        const buffer = await workbook.xlsx.writeBuffer();
-        const blob = new Blob([buffer as BlobPart], {
-          type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
-        });
-        const url = URL.createObjectURL(blob);
-        const download = document.createElement('a');
-        download.href = url;
-        download.download = `investor-sidecar-${timestamp}.xlsx`;
-        document.body.appendChild(download);
-        download.click();
-        download.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 1_000);
-        setExportState('idle');
-      } catch (error) {
-        console.error('Export to Excel failed:', error);
-        setExportState('error');
-      }
-    });
-  };
-
-  return (
-    /* text-center is explicit because the centring used to be inherited from App.css's
-       leftover Vite-template `#root { text-align: center }`, which also cost the panel 2rem
-       of padding on each side -- 20% of its width at 320px. */
-    <div className="mb-6 text-center">
-      <h1 className="text-2xl font-bold mb-2 text-gray-900 dark:text-white">Investor Sidecar</h1>
-      <button
-        onClick={exportToExcel}
-        disabled={exportState === 'exporting'}
-        className="bg-green-600 text-white px-4 py-2 rounded hover:bg-green-700 disabled:opacity-60 disabled:cursor-not-allowed"
-      >
-        {exportState === 'exporting' ? 'Exporting…' : 'Export to Excel'}
-      </button>
-      {exportState === 'error' && (
-        <p className="mt-2 text-sm text-red-600 dark:text-red-400">
-          Export failed. Check the browser console for details and try again.
-        </p>
-      )}
-    </div>
-  );
-}
-
-/** Exported for tests: the global-assumption fields and the card-metric pickers. */
-export function ParametersSelector({
-  parameters, 
-  setParameters 
-}: { 
-  parameters: GlobalParameters, 
-  setParameters: (params: GlobalParameters) => void 
+export function AppearanceMenu({ parameters, setParameters }: {
+  parameters: GlobalParameters;
+  setParameters: (params: GlobalParameters) => void;
 }) {
-  const [isExpanded, setIsExpanded] = useState(false);
-
+  const [isOpen, setIsOpen] = useState(false);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const [menuTop, setMenuTop] = useState(0);
+  useEffect(() => {
+    if (!isOpen) return;
+    const positionBelowTrigger = () => {
+      const bottom = triggerRef.current?.getBoundingClientRect().bottom ?? 0;
+      setMenuTop(bottom + 8);
+    };
+    const dismissOutside = (event: PointerEvent) => {
+      if (!menuRef.current?.contains(event.target as Node)) setIsOpen(false);
+    };
+    const dismissWithEscape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setIsOpen(false);
+    };
+    positionBelowTrigger();
+    document.addEventListener('pointerdown', dismissOutside);
+    document.addEventListener('keydown', dismissWithEscape);
+    window.addEventListener('resize', positionBelowTrigger);
+    document.addEventListener('scroll', positionBelowTrigger, true);
+    return () => {
+      document.removeEventListener('pointerdown', dismissOutside);
+      document.removeEventListener('keydown', dismissWithEscape);
+      window.removeEventListener('resize', positionBelowTrigger);
+      document.removeEventListener('scroll', positionBelowTrigger, true);
+    };
+  }, [isOpen]);
   return (
-    <div className="mb-6 bg-gray-50 dark:bg-gray-800 rounded-lg p-4 shadow-sm border border-gray-200 dark:border-gray-700">
-      <div className="flex justify-between items-center cursor-pointer" onClick={() => setIsExpanded(!isExpanded)}>
-        <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Global Parameters</h2>
-        <div className="flex items-center space-x-2">
-          <button
-            onClick={(e) => {
-              e.stopPropagation();
-              setParameters({
-                ...parameters,
-                isDarkMode: !parameters.isDarkMode
-              });
-            }}
-            className="p-2 rounded-full hover:bg-gray-200 dark:hover:bg-gray-700"
-          >
-            {parameters.isDarkMode ? (
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6 text-gray-800 dark:text-yellow-300" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 3v1m0 16v1m9-9h-1M4 12H3m15.364 6.364l-.707-.707M6.343 6.343l-.707-.707m12.728 0l-.707.707M6.343 17.657l-.707.707M16 12a4 4 0 11-8 0 4 4 0 018 0z" />
-              </svg>
-            ) : (
-              <svg xmlns="http://www.w3.org/2000/svg" className="h-6 w-6 text-gray-800" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M20.354 15.354A9 9 0 018.646 3.646 9.003 9.003 0 0012 21a9.003 9.003 0 008.354-5.646z" />
-              </svg>
-            )}
-          </button>
-          <svg 
-            className={`w-6 h-6 transform transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''} text-black dark:text-gray-200`}
-            fill="none" 
-            stroke="currentColor" 
-            viewBox="0 0 24 24"
-          >
-            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
-          </svg>
-        </div>
-      </div>
-
-      <div className={`space-y-5 mt-4 transition-all duration-200 ${isExpanded ? 'block' : 'hidden'}`}>
-        <p className="text-xs text-gray-500 dark:text-gray-400 -mt-1">
-          These are your defaults. Every house inherits them until its own Purchase or Expenses dropdown overrides a specific field.
-        </p>
-
-        <div>
-          <span className="mb-2 block text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">Text size</span>
+    <div ref={menuRef} className="relative">
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-label="Appearance settings"
+        title="Appearance settings"
+        aria-expanded={isOpen}
+        onClick={() => setIsOpen((open) => !open)}
+        className="rounded-md p-1 text-gray-500 transition-colors hover:bg-indigo-50 hover:text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:text-gray-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-300"
+      >
+        <HiOutlineSwatch aria-hidden="true" className="h-4 w-4" />
+      </button>
+      {isOpen && (
+        <div
+          role="dialog"
+          aria-label="Appearance settings"
+          style={{ top: menuTop }}
+          className="fixed right-3 z-50 w-[calc(100vw-1.5rem)] max-w-56 rounded-lg border border-gray-200 bg-white p-3 text-left shadow-lg dark:border-gray-700 dark:bg-gray-800"
+        >
+          <div className="flex items-center justify-between gap-3">
+            <span className="text-sm font-medium text-gray-700 dark:text-gray-200">Theme</span>
+            <button
+              type="button"
+              aria-label={parameters.isDarkMode ? 'Use light theme' : 'Use dark theme'}
+              aria-pressed={parameters.isDarkMode}
+              onClick={() => setParameters({ ...parameters, isDarkMode: !parameters.isDarkMode })}
+              className="rounded-md border border-gray-200 p-1.5 text-gray-600 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
+            >
+              {parameters.isDarkMode
+                ? <HiOutlineSun aria-hidden="true" className="h-5 w-5" />
+                : <HiOutlineMoon aria-hidden="true" className="h-5 w-5" />}
+            </button>
+          </div>
+          <span className="mb-2 mt-3 block text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500">
+            Text size
+          </span>
           <div className="grid grid-cols-3 rounded-md bg-gray-100 p-0.5 dark:bg-gray-900" role="group" aria-label="Panel text size">
             {(['compact', 'standard', 'large'] as PanelFontSize[]).map((size) => {
               const selected = parameters.fontSize === size;
@@ -745,9 +1005,221 @@ export function ParametersSelector({
             })}
           </div>
         </div>
+      )}
+    </div>
+  );
+}
 
-        <div>
-          <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Financing</span>
+function Title({ demoGuide, onDemoToggle, parameters, setParameters }: {
+  demoGuide: DemoGuideState | null;
+  onDemoToggle: (enabled: boolean) => void;
+  parameters: GlobalParameters;
+  setParameters: (params: GlobalParameters) => void;
+}) {
+  const [exportState, setExportState] = useState<'idle' | 'exporting' | 'error'>('idle');
+
+  const exportToExcel = () => {
+    setExportState('exporting');
+    chrome.storage.local.get(['storedHouses', 'globalParams'], async (result) => {
+      try {
+        const houses: House[] = result.storedHouses || [];
+        // Same migration as the panel's load path, so an export can't compute against
+        // assumptions the cards aren't using.
+        const globalParams: GlobalParameters = migrateGlobalParams(result.globalParams || {});
+
+        if (houses.length === 0) {
+          setExportState('idle');
+          return;
+        }
+
+        await downloadAnalysisReport(houses, globalParams);
+        setExportState('idle');
+      } catch (error) {
+        console.error('Export to Excel failed:', error);
+        setExportState('error');
+      }
+    });
+  };
+
+  return (
+    /* text-center is explicit because the centring used to be inherited from App.css's
+       leftover Vite-template `#root { text-align: center }`, which also cost the panel 2rem
+       of padding on each side -- 20% of its width at 320px. */
+    <header className="mb-3">
+      <h1 className="mb-1.5 text-center text-xl font-bold leading-tight text-gray-900 dark:text-white">Investor Sidecar</h1>
+      <div data-testid="panel-utility-bar" className="flex items-center justify-between gap-2">
+        <button
+          onClick={exportToExcel}
+          disabled={exportState === 'exporting'}
+          className="whitespace-nowrap rounded-md bg-green-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-green-700 disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          {exportState === 'exporting' ? 'Exporting…' : 'Export to Excel'}
+        </button>
+        <div className="flex shrink-0 items-center gap-1">
+          <AppearanceMenu parameters={parameters} setParameters={setParameters} />
+          <a
+            href="https://forms.gle/R8G5ww5FfGGcfUY9A"
+            target="_blank"
+            rel="noreferrer"
+            aria-label="Send feedback"
+            title="Send feedback"
+            className="rounded-md p-1 text-gray-500 transition-colors hover:bg-indigo-50 hover:text-indigo-600 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 dark:text-gray-400 dark:hover:bg-indigo-950 dark:hover:text-indigo-300"
+          >
+            <HiOutlineChatBubbleBottomCenterText aria-hidden="true" className="h-4 w-4" />
+          </a>
+          {demoGuide && (
+            <label htmlFor="demo-mode-switch" className="flex cursor-pointer items-center gap-1 text-[11px] font-medium text-gray-600 dark:text-gray-300">
+              <span>Demo<span className="sr-only"> mode</span></span>
+              <input
+                id="demo-mode-switch"
+                type="checkbox"
+                role="switch"
+                aria-label="Demo mode"
+                checked={demoGuide.enabled}
+                onChange={() => onDemoToggle(!demoGuide.enabled)}
+                className="relative h-5 w-9 shrink-0 cursor-pointer appearance-none rounded-full bg-gray-300 transition-colors before:absolute before:left-0.5 before:top-0.5 before:h-4 before:w-4 before:rounded-full before:bg-white before:shadow before:transition-transform checked:bg-indigo-600 checked:before:translate-x-4 focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-500 focus-visible:ring-offset-2 dark:bg-gray-600 dark:checked:bg-indigo-500 dark:focus-visible:ring-offset-gray-900"
+              />
+            </label>
+          )}
+        </div>
+      </div>
+      {exportState === 'error' && (
+        <p className="mt-2 text-sm text-red-600 dark:text-red-400">
+          Export failed. Check the browser console for details and try again.
+        </p>
+      )}
+    </header>
+  );
+}
+
+function ParameterCategory({ id, title, children }: {
+  id: string;
+  title: string;
+  children: ReactNode;
+}) {
+  const [isOpen, setIsOpen] = useState(false);
+  const contentId = `global-category-${id}`;
+  return (
+    <section className="overflow-hidden rounded-lg border border-gray-200 bg-white dark:border-gray-700 dark:bg-gray-800">
+      <button
+        type="button"
+        data-testid={`global-category-${id}-toggle`}
+        aria-expanded={isOpen}
+        aria-controls={contentId}
+        onClick={() => setIsOpen((open) => !open)}
+        className="flex w-full items-center justify-between gap-3 px-3 py-2.5 text-left text-sm font-medium text-gray-700 hover:bg-gray-50 dark:text-gray-200 dark:hover:bg-gray-700"
+      >
+        <span>{title}</span>
+        <svg
+          aria-hidden="true"
+          className={`h-4 w-4 shrink-0 transform transition-transform ${isOpen ? 'rotate-180' : ''}`}
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+        </svg>
+      </button>
+      <div id={contentId} className={isOpen ? 'border-t border-gray-200 p-3 dark:border-gray-700' : 'hidden'}>
+        {children}
+      </div>
+    </section>
+  );
+}
+
+/** Exported for tests: the global-assumption fields and the card-metric pickers. */
+export function ParametersSelector({
+  parameters, 
+  setParameters 
+}: { 
+  parameters: GlobalParameters, 
+  setParameters: (params: GlobalParameters) => void 
+}) {
+  const [isExpanded, setIsExpanded] = useState(false);
+
+  return (
+    <div className="mb-6 bg-gray-50 dark:bg-gray-800 rounded-lg p-4 shadow-sm border border-gray-200 dark:border-gray-700">
+      <button
+        type="button"
+        aria-expanded={isExpanded}
+        onClick={() => setIsExpanded((expanded) => !expanded)}
+        className="flex w-full cursor-pointer items-center justify-between text-left"
+      >
+        <h2 className="text-lg font-semibold text-gray-900 dark:text-white">Global Parameters</h2>
+        <svg
+          aria-hidden="true"
+          className={`h-6 w-6 transform text-black transition-transform duration-200 ${isExpanded ? 'rotate-180' : ''} dark:text-gray-200`}
+          fill="none"
+          stroke="currentColor"
+          viewBox="0 0 24 24"
+        >
+          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+        </svg>
+      </button>
+
+      <div className={`mt-4 space-y-3 transition-all duration-200 ${isExpanded ? 'block' : 'hidden'}`}>
+        <p className="text-xs text-gray-500 dark:text-gray-400 -mt-1">
+          These are your defaults. Every house inherits them until its own Purchase or Expenses dropdown overrides a specific field.
+        </p>
+
+        <ParameterCategory id="strategy-metrics" title="Strategy & metrics">
+          {/* Strategy changes which metrics are available, so the two controls live in one
+              decision area and update together instead of being separated by assumptions. */}
+          {hasMultipleModes && (
+            <div>
+              <h3 className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+                Default strategy
+              </h3>
+              <div className="grid grid-cols-3 gap-2">
+                {MODE_IDS.map((id) => {
+                  const selected = parameters.mode === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      data-testid={`global-mode-${id}`}
+                      aria-pressed={selected}
+                      className={`rounded-lg border px-2 py-2.5 text-center transition-colors ${
+                        selected
+                          ? 'border-blue-500 bg-blue-50 dark:border-blue-400 dark:bg-blue-950'
+                          : 'border-gray-300 bg-white hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700'
+                      }`}
+                      onClick={() => setParameters({ ...parameters, mode: id })}
+                    >
+                      <span className={`block text-xs font-medium ${
+                        selected ? 'text-blue-900 dark:text-blue-100' : 'text-gray-800 dark:text-gray-200'
+                      }`}>
+                        {MODES[id].label}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="mt-1.5 text-xs text-gray-400 dark:text-gray-500">
+                Applies to every house that hasn't chosen its own.
+              </p>
+            </div>
+          )}
+
+          <div className={hasMultipleModes ? 'mt-4 border-t border-gray-200 pt-4 dark:border-gray-700' : undefined}>
+            <h3 className="mb-2 text-xs font-medium uppercase tracking-wide text-gray-500 dark:text-gray-400">
+              Metrics on each card
+            </h3>
+            <MetricSelects
+              mode={resolveMode(null, parameters.mode).value}
+              selected={cardMetricsFor(parameters, resolveMode(null, parameters.mode).value)}
+              onChange={(next) => {
+                const activeMode = resolveMode(null, parameters.mode).value;
+                setParameters({
+                  ...parameters,
+                  cardMetrics: { ...parameters.cardMetrics, [activeMode]: next }
+                });
+              }}
+            />
+          </div>
+        </ParameterCategory>
+
+        <ParameterCategory id="financing" title="Financing">
           <div className="grid grid-cols-2 gap-3">
             <div className="col-span-2 rounded-md border border-gray-200 p-2.5 dark:border-gray-700">
               <div className="mb-2 flex items-center justify-between gap-3">
@@ -784,11 +1256,12 @@ export function ParametersSelector({
               onChange={(v) => setParameters({ ...parameters, interestRate: v ?? 0 })} />
             <GlobalNumberField id="pmiRateInput" label="PMI (under 20% down)" value={parameters.pmiRate} max={5}
               onChange={(v) => setParameters({ ...parameters, pmiRate: v ?? 0 })} />
+            <GlobalNumberField id="closingCostRateInput" label="Closing costs" value={parameters.closingCostRate} max={20}
+              onChange={(v) => setParameters({ ...parameters, closingCostRate: v ?? 0 })} />
           </div>
-        </div>
+        </ParameterCategory>
 
-        <div>
-          <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Operating assumptions</span>
+        <ParameterCategory id="operating" title="Operating assumptions">
           <div className="grid grid-cols-2 gap-3">
             <GlobalNumberField id="propertyTaxRateInput" label="Property tax" value={parameters.propertyTaxRate ?? null} max={10}
               placeholder="e.g. 1.2"
@@ -803,66 +1276,8 @@ export function ParametersSelector({
               onChange={(v) => setParameters({ ...parameters, capExRate: v ?? 0 })} />
             <GlobalNumberField id="managementRateInput" label="Management" value={parameters.managementRate} max={100}
               onChange={(v) => setParameters({ ...parameters, managementRate: v ?? 0 })} />
-            <GlobalNumberField id="closingCostRateInput" label="Closing costs" value={parameters.closingCostRate} max={20}
-              onChange={(v) => setParameters({ ...parameters, closingCostRate: v ?? 0 })} />
           </div>
-        </div>
-
-        {/* Tiles rather than a select: there is width for them here, and the one-line
-            description is what tells someone which strategy they are picking. */}
-        {hasMultipleModes && (
-          <div>
-            <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Strategy</span>
-            <div className="grid grid-cols-2 gap-2">
-              {MODE_IDS.map((id) => {
-                const selected = parameters.mode === id;
-                return (
-                  <button
-                    key={id}
-                    type="button"
-                    data-testid={`global-mode-${id}`}
-                    aria-pressed={selected}
-                    className={`rounded-lg border p-2 text-left transition-colors ${
-                      selected
-                        ? 'border-blue-500 bg-blue-50 dark:border-blue-400 dark:bg-blue-950'
-                        : 'border-gray-300 bg-white hover:bg-gray-50 dark:border-gray-600 dark:bg-gray-800 dark:hover:bg-gray-700'
-                    }`}
-                    onClick={() => setParameters({ ...parameters, mode: id })}
-                  >
-                    <span className={`block text-sm font-medium ${
-                      selected ? 'text-blue-900 dark:text-blue-100' : 'text-gray-800 dark:text-gray-200'
-                    }`}>
-                      {MODES[id].label}
-                    </span>
-                    <span className="mt-0.5 block text-[11px] leading-tight text-gray-500 dark:text-gray-400">
-                      {MODES[id].description}
-                    </span>
-                  </button>
-                );
-              })}
-            </div>
-            {/* Said plainly because this control exists at two levels and only one of them is
-                undoable: the per-card one goes through the worker, this one does not. */}
-            <p className="mt-1.5 text-xs text-gray-400 dark:text-gray-500">
-              Applies to every house that hasn't chosen its own.
-            </p>
-          </div>
-        )}
-
-        <div>
-          <span className="text-xs font-medium uppercase tracking-wide text-gray-400 dark:text-gray-500 block mb-2">Metrics on each card</span>
-          <MetricSelects
-            mode={resolveMode(null, parameters.mode).value}
-            selected={cardMetricsFor(parameters, resolveMode(null, parameters.mode).value)}
-            onChange={(next) => {
-              const activeMode = resolveMode(null, parameters.mode).value;
-              setParameters({
-                ...parameters,
-                cardMetrics: { ...parameters.cardMetrics, [activeMode]: next }
-              });
-            }}
-          />
-        </div>
+        </ParameterCategory>
 
       </div>
     </div>

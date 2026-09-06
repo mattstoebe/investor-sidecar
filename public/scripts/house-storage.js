@@ -65,7 +65,7 @@ export function applyLocalParams(houses, key, localParams, writer) {
 }
 
 /**
- * Applies API-only fields to the newest copy of a house in storage. The network
+ * Applies non-tax API fields to the newest copy of a house in storage. The network
  * request may have started with an older copy, so never spread that stale record
  * back over current user-entered local parameters.
  *
@@ -79,25 +79,12 @@ export function mergeEnrichmentIntoLatest(houses, key, enrichment) {
   if (index === -1) return null;
 
   const current = houses[index];
-  const localParams = { ...(current.localParams || {}) };
-  if (
-    enrichment.apiTaxRate !== null &&
-    enrichment.apiTaxRate !== undefined &&
-    (localParams.propertyTaxRate === null || localParams.propertyTaxRate === undefined)
-  ) {
-    localParams.propertyTaxRate = enrichment.apiTaxRate;
-  }
-
-  // Stamped as a foreign write so a mounted card adopts it. This is the path the old
-  // one-off "sync localPropertyTaxRate when enrichment lands" effect in the card existed
-  // to serve; useHouseParams now covers it generically.
+  // Property tax is intentionally not part of enrichment. Never seed apiTaxRate,
+  // taxError, or localParams.propertyTaxRate from a remote response.
   const updatedHouse = {
     ...stampRevision(current, 'enrichment'),
-    apiTaxRate: enrichment.apiTaxRate,
-    taxError: enrichment.taxError,
     rentEstimate: enrichment.rentEstimate,
     rentError: enrichment.rentError,
-    localParams,
   };
   const updatedHouses = [...houses];
   updatedHouses[index] = updatedHouse;
@@ -121,6 +108,21 @@ function mergePresent(current, incoming) {
   return merged;
 }
 
+const MEANINGFUL_PAGE_DETAIL_FIELDS = [
+  'propertyType', 'yearBuilt', 'lotSizeSqft', 'parkingSpaces', 'stories',
+  'daysOnMarket', 'listedDate', 'mlsId', 'brokerage', 'description'
+];
+
+/** A successful message is not necessarily a successful detail capture. */
+export function hasSupplementalPageDetails(house) {
+  if (present(house?.hoa)) return true;
+  const details = house?.details;
+  if (!details) return false;
+  if (MEANINGFUL_PAGE_DETAIL_FIELDS.some((field) => present(details[field]))) return true;
+  return Array.isArray(details.extraFacts) && details.extraFacts.some((fact) =>
+    present(fact?.label) && present(fact?.value));
+}
+
 /**
  * Merges facts read from a detail page into the newest stored record.
  *
@@ -138,13 +140,12 @@ export function mergePageDetailsIntoLatest(houses, key, incoming, now = Date.now
     if (present(incoming?.[field])) updatedHouse[field] = incoming[field];
   }
 
-  const details = mergePresent(current.details, incoming?.details);
-  if (incoming?.details?.tax) {
-    details.tax = mergePresent(current.details?.tax, incoming.details.tax);
-    if (Array.isArray(incoming.details.tax.history) && incoming.details.tax.history.length > 0) {
-      details.tax.history = incoming.details.tax.history.slice(0, 10);
-    }
-  }
+  // Tax is deliberately excluded from enrichment. Projected property tax comes from the
+  // bundled ZIP baseline; a detail-page refresh must never replace that with paid history
+  // or a brittle lazy-loaded listing estimate.
+  const incomingDetails = incoming?.details ? { ...incoming.details } : incoming?.details;
+  if (incomingDetails) delete incomingDetails.tax;
+  const details = mergePresent(current.details, incomingDetails);
   if (Array.isArray(incoming?.details?.extraFacts) && incoming.details.extraFacts.length > 0) {
     details.extraFacts = incoming.details.extraFacts.slice(0, 100);
   }
@@ -152,13 +153,15 @@ export function mergePageDetailsIntoLatest(houses, key, incoming, now = Date.now
   updatedHouse.details = {
     ...details,
     schemaVersion: 1,
-    enrichedAt: now,
     source: incoming?.source || current.source || 'redfin'
   };
+  const enriched = hasSupplementalPageDetails(updatedHouse);
+  if (enriched) updatedHouse.details.enrichedAt = now;
+  else delete updatedHouse.details.enrichedAt;
 
   const updatedHouses = [...houses];
   updatedHouses[index] = updatedHouse;
-  return { updatedHouses, updatedHouse };
+  return { updatedHouses, updatedHouse, enriched };
 }
 
 /** Resolves a manually-defined layout at the moment a rent-comp session starts. */

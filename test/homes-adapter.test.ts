@@ -841,6 +841,7 @@ describe('HomesAdapter — detail enrichment', () => {
       <div id="amenities-container">
         <div class="subcategory"><h3 class="amenity-name">Home Type</h3><ul><li class="amenities-detail">Condominium</li></ul></div>
         <div class="subcategory"><h3 class="amenity-name">Year Built</h3><ul><li class="amenities-detail">Built in 1903</li></ul></div>
+        <div class="subcategory"><h3 class="amenity-name">Est. Annual Taxes</h3><ul><li class="amenities-detail">$6,250</li></ul></div>
         <div class="subcategory"><h3 class="amenity-name">Tax Info</h3><ul>
           <li class="amenities-detail">Tax Annual Amount: 1308</li>
           <li class="amenities-detail">Tax Year: 2023</li>
@@ -851,7 +852,12 @@ describe('HomesAdapter — detail enrichment', () => {
     const details = HomesAdapter.extractFromDetailPage()!.details!;
     expect(details).toMatchObject({
       propertyType: 'Condominium', yearBuilt: 1903,
-      tax: { annualAmount: 1308, year: 2023, sourceKind: 'listing-reported' }
+      tax: {
+        annualAmount: 1308, estimatedAnnualAmount: 6250, year: 2023,
+        sourceKind: 'listing-reported',
+        annualSourceLabel: 'Homes.com reported tax amount',
+        estimatedSourceLabel: 'Homes.com estimated annual taxes'
+      }
     });
   });
 });

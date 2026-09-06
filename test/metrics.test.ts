@@ -277,7 +277,7 @@ describe('legacy interest-rate rescale', () => {
     const unmigrated = analyzeHouse('$400,000', 0, { monthlyRent: 3000 },
       { ...DEFAULT_GLOBAL_PARAMETERS, propertyTaxRate: 1, interestRate: 0.07 });
     const migrated = analyzeHouse('$400,000', 0, { monthlyRent: 3000 },
-      { ...DEFAULT_GLOBAL_PARAMETERS, propertyTaxRate: 1, ...migrateGlobalParams({ interestRate: 0.07 }) });
+      { ...DEFAULT_GLOBAL_PARAMETERS, ...migrateGlobalParams({ interestRate: 0.07 }), propertyTaxRate: 1 });
     expect(unmigrated.ok && migrated.ok).toBe(true);
     if (!unmigrated.ok || !migrated.ok) return;
     // 0.07% on a $320k loan is ~$890/mo; 7% is ~$2,129.

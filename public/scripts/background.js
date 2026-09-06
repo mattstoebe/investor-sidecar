@@ -9,6 +9,17 @@ import { mergeCompSession } from './comp-session.js';
 import { appendSidecarNotice, dismissSidecarNotice } from './sidecar-notices.js';
 
 const COMP_SESSION_STALE_MS = 6 * 60 * 60 * 1000;
+const DEMO_GUIDE_STORAGE_KEY = 'demoGuide';
+
+function validZillowDetailUrl(value) {
+    try {
+        const url = new URL(value);
+        return (url.hostname === 'zillow.com' || url.hostname.endsWith('.zillow.com'))
+            && url.pathname.includes('/homedetails/');
+    } catch {
+        return false;
+    }
+}
 
 function normalizeMapVisibility(value, legacyDefault = false) {
     const defaultVisible = typeof value?.defaultVisible === 'boolean'
@@ -55,7 +66,14 @@ function summariseUndo(log) {
 
 // Serialize all read-modify-write access to stored houses.
 let storedHousesQueue = Promise.resolve();
-let compSessionStartQueue = Promise.resolve();
+let compSessionQueue = Promise.resolve();
+let zillowEnrichmentStartQueue = Promise.resolve();
+
+/** Serialize every comp-session read/modify/write, including tab lifecycle callbacks. */
+function queueCompSession(operation) {
+    compSessionQueue = compSessionQueue.then(operation, operation);
+    return compSessionQueue;
+}
 
 function mutateStoredHouses(mutate, undoable) {
     const run = async () => {
@@ -93,6 +111,28 @@ function mutateStoredHouses(mutate, undoable) {
 }
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === 'startZillowEnrichment') {
+        const start = async () => {
+            if (!validZillowDetailUrl(request.url) || typeof request.propertyID !== 'string'
+                || !request.propertyID.trim()) {
+                sendResponse({ ok: false, reason: 'Invalid Zillow enrichment request.' });
+                return;
+            }
+            try {
+                const tab = await chrome.tabs.create({ url: request.url, active: true });
+                if (!Number.isInteger(tab.id)) throw new Error('Chrome did not create an enrichment tab.');
+                sendResponse({ ok: true, tabId: tab.id });
+            } catch (error) {
+                sendResponse({
+                    ok: false,
+                    reason: error instanceof Error ? error.message : 'Could not open Zillow.'
+                });
+            }
+        };
+        zillowEnrichmentStartQueue = zillowEnrichmentStartQueue.then(start, start);
+        return true;
+    }
+
     if (request.action === 'addSidecarNotice') {
         (async () => {
             const stored = await chrome.storage.local.get('sidecarNotices');
@@ -144,12 +184,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             try {
                 const key = houseKey(house);
                 let tracked = false;
+                let enriched = false;
                 await mutateStoredHouses((houses) => {
                     const merged = mergePageDetailsIntoLatest(houses, key, house);
                     tracked = merged !== null;
+                    enriched = merged?.enriched === true;
                     return merged ? merged.updatedHouses : null;
                 });
-                sendResponse({ ok: true, enriched: tracked, tracked });
+                sendResponse({ ok: true, enriched, tracked });
             } catch (error) {
                 sendResponse({
                     ok: false,
@@ -483,19 +525,25 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 });
             }
         };
-        compSessionStartQueue = compSessionStartQueue.then(start, start);
+        queueCompSession(start);
         return true;
     }
 
     if (request.action === "endCompSession") {
-        chrome.storage.local.remove('compSession', () => {
+        queueCompSession(async () => {
+            await chrome.storage.local.remove('compSession');
             sendResponse({ ok: true });
+        }).catch((error) => {
+            sendResponse({
+                ok: false,
+                reason: error instanceof Error ? error.message : 'Chrome storage failed'
+            });
         });
         return true;
     }
 
     if (request.action === "getCompSession") {
-        (async () => {
+        queueCompSession(async () => {
             const stored = await chrome.storage.local.get('compSession');
             const session = stored.compSession || null;
             const tabId = sender.tab?.id;
@@ -510,7 +558,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
                 return;
             }
             sendResponse({ session });
-        })();
+        }).catch(() => sendResponse({ session: null }));
         return true;
     }
 
@@ -528,34 +576,53 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
 
 chrome.tabs.onCreated.addListener((tab) => {
     if (tab.openerTabId === undefined) return;
-    chrome.storage.local.get('compSession').then(({ compSession }) => {
+    queueCompSession(async () => {
+        const { compSession } = await chrome.storage.local.get('compSession');
         if (!compSession || !compSession.tabIds.includes(tab.openerTabId)) return;
         if (compSession.tabIds.includes(tab.id)) return;
-        chrome.storage.local.set({
+        await chrome.storage.local.set({
             compSession: { ...compSession, tabIds: [...compSession.tabIds, tab.id] }
         });
-    });
+    }).catch((error) => console.error('Could not add a comp-session tab:', error));
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
-    chrome.storage.local.get('compSession').then(({ compSession }) => {
+    queueCompSession(async () => {
+        const { compSession } = await chrome.storage.local.get('compSession');
         if (!compSession || !compSession.tabIds.includes(tabId)) return;
         const remaining = compSession.tabIds.filter((id) => id !== tabId);
         if (remaining.length === 0) {
-            chrome.storage.local.remove('compSession');
+            await chrome.storage.local.remove('compSession');
         } else {
-            chrome.storage.local.set({ compSession: { ...compSession, tabIds: remaining } });
+            await chrome.storage.local.set({ compSession: { ...compSession, tabIds: remaining } });
         }
-    });
+    }).catch((error) => console.error('Could not remove a comp-session tab:', error));
 });
 
 // One-time, idempotent migration for comps captured from more than one website before
 // address dedupe existed. It also makes exports and every panel consumer see one row.
 void mutateStoredHouses((houses) => mergeDuplicateHouseComps(houses));
 
-chrome.runtime.onInstalled.addListener(() => {
+chrome.runtime.onInstalled.addListener((details) => {
     if (chrome.sidePanel) {
         chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true });
     }
+    chrome.storage.local.get(DEMO_GUIDE_STORAGE_KEY).then((stored) => {
+        if (Object.prototype.hasOwnProperty.call(stored, DEMO_GUIDE_STORAGE_KEY)) return;
+        const enabled = details?.reason === 'install';
+        return chrome.storage.local.set({
+            [DEMO_GUIDE_STORAGE_KEY]: {
+                schemaVersion: 3,
+                enabled,
+                status: 'not-started',
+                entrySource: null,
+                activeSubjectKey: null,
+                completedStepIds: [],
+                manualRentPathChosen: false,
+                startedAt: null,
+                completedAt: null
+            }
+        });
+    }).catch((error) => console.error('Could not initialize Demo mode:', error));
     console.log("Extension installed and side panel behavior set.");
 });

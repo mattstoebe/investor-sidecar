@@ -12,6 +12,11 @@ import type { House } from '../src/App';
  */
 
 describe('param registry', () => {
+  it('caps rent shares that cannot exceed the whole', () => {
+    expect(PARAMS.vacancyRate.max).toBe(100);
+    expect(PARAMS.managementRate.max).toBe(100);
+  });
+
   it('registers every declared key exactly once', () => {
     expect(new Set(PARAM_KEYS).size).toBe(PARAM_KEYS.length);
     for (const key of PARAM_KEYS) {
@@ -116,10 +121,8 @@ describe('reading stored params', () => {
     expect(params.rehabBudget).toBe(45000);
   });
 
-  // What the retired mount-time effect did, kept because a house enriched before the worker
-  // wrote localParams.propertyTaxRate itself still only carries the API field.
-  it('falls back to the API tax rate when no override is stored', () => {
-    expect(readLocalParams(house({}, { apiTaxRate: 1.85 })).propertyTaxRate).toBe(1.85);
+  it('does not seed the editable tax rate from legacy enrichment data', () => {
+    expect(readLocalParams(house({}, { apiTaxRate: 1.85 })).propertyTaxRate).toBeNull();
   });
 
   it('prefers a stored override over the API tax rate', () => {

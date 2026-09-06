@@ -1,5 +1,8 @@
 import { parseMoney } from './analysis';
+import { paidTaxHistoryOptions, resolvePropertyTax } from './listing-tax';
 import { resolveMode } from './modes';
+import { propertyTaxBaselineFor } from './property-tax-baselines';
+import type { PropertyTaxBaselines } from './property-tax-baselines';
 import type { Comp, GlobalParameters, House, ModeId } from './types';
 import { grossUnitRent, rentUnitGroupLabel } from './unit-rents';
 import type { CellObject, WorkBook, WorkSheet } from 'xlsx';
@@ -32,7 +35,14 @@ type UnitRow = {
 type PropertyInputs = {
   price: number;
   grossRent: number;
-  annualTax: number;
+  annualTax: number | null;
+  taxBasis: 'Underwriting estimate' | 'Manual rate' | 'Paid history';
+  taxRate: number | null;
+  taxRateLabel: string;
+  taxBaselineNote: string | null;
+  paidTaxYear: number | null;
+  paidAnnualTax: number | null;
+  estimatedAnnualTax: number | null;
   insuranceRate: number;
   hoa: number;
   closingRate: number;
@@ -47,6 +57,7 @@ type PropertyInputs = {
   maintenanceRate: number;
   capExRate: number;
   managementRate: number;
+  pmiRate: number;
   sellingRate: number;
   maoRate: number;
   refiLtv: number;
@@ -326,7 +337,11 @@ const numberFromText = (value: string | number | null | undefined): number | nul
   return Number.isFinite(parsed) ? parsed : null;
 };
 
-const inputsFor = (house: House, globals: GlobalParameters): PropertyInputs => {
+const inputsFor = (
+  house: House,
+  globals: GlobalParameters,
+  taxBaselines: PropertyTaxBaselines
+): PropertyInputs => {
   const local = house.localParams;
   const price = local?.price ?? parseMoney(house.price) ?? 0;
   const unitConfig = local?.unitRent;
@@ -351,24 +366,68 @@ const inputsFor = (house: House, globals: GlobalParameters): PropertyInputs => {
   const downPayment = downMode === 'dollars'
     ? Math.min(local?.downPaymentDollars ?? globals.downPaymentDollars ?? 0, price)
     : Math.min(price * localOrGlobal(house, globals, 'percentDown', 'percentDown') / 100, price);
-  const taxRate = typeof local?.propertyTaxRate === 'number'
-    ? local.propertyTaxRate
-    : globals.propertyTaxRate ?? 0;
-  const annualTax = typeof local?.propertyTaxRate === 'number'
-    ? price * taxRate / 100
-    : house.details?.tax?.annualAmount ?? price * taxRate / 100;
+  const zipBaseline = propertyTaxBaselineFor(house.address, taxBaselines);
+  const taxResolution = resolvePropertyTax({
+    tax: house.details?.tax,
+    price,
+    localRate: local?.propertyTaxRate,
+    apiRate: house.apiTaxRate,
+    globalRate: globals.propertyTaxRate,
+    selection: local?.taxValueSource,
+    historyYear: local?.taxHistoryYear,
+    zipBaseline,
+    zipRateOverride: local?.zipTaxRate
+  });
+  const historyOptions = paidTaxHistoryOptions(house.details?.tax);
+  const paidTax = taxResolution.selection === 'history' && local?.taxHistoryYear !== null
+    && local?.taxHistoryYear !== undefined
+    ? historyOptions.find((entry) => entry.year === local.taxHistoryYear)
+    : historyOptions[0];
+  const configuredTaxRate = typeof local?.propertyTaxRate === 'number'
+    && local.propertyTaxRate !== house.apiTaxRate ? local.propertyTaxRate
+    : typeof globals.propertyTaxRate === 'number' ? globals.propertyTaxRate : null;
+  const taxBasis: PropertyInputs['taxBasis'] = taxResolution.selection === 'history'
+    ? 'Paid history'
+    : taxResolution.selection === 'zip'
+      ? 'Underwriting estimate'
+      : 'Manual rate';
+  const taxRate = taxBasis === 'Underwriting estimate'
+    ? typeof local?.zipTaxRate === 'number'
+      ? local.zipTaxRate / 100
+      : zipBaseline?.effectiveRate ?? null
+    : configuredTaxRate === null ? null : configuredTaxRate / 100;
+  const estimatedAnnualTax = house.details?.tax?.estimatedAnnualAmount
+    ?? (typeof house.details?.tax?.estimatedMonthlyAmount === 'number'
+      ? house.details.tax.estimatedMonthlyAmount * 12 : null);
+  const annualTax = taxResolution.annualAmount;
   const groupsTotal = unitRows.reduce((total, unit) => total + unit.quantity, 0);
 
   return {
     price,
     grossRent,
     annualTax,
+    taxBasis,
+    taxRate,
+    taxRateLabel: zipBaseline && taxBasis === 'Underwriting estimate'
+      ? `Underwriting estimate (${zipBaseline.selectedEvidence?.geographyLabel
+        ?? `ZIP ${zipBaseline.zip}`}${typeof local?.zipTaxRate === 'number' ? ' · edited' : ''})`
+      : 'Manual tax rate',
+    taxBaselineNote: zipBaseline ? [
+      `Underwriting rate: ${(zipBaseline.effectiveRate * 100).toFixed(2)}% (highest matched baseline).`,
+      ...(zipBaseline.evidence ?? []).map((evidence) =>
+        `${evidence.geographyLabel}: ${(evidence.effectiveRate * 100).toFixed(2)}% · ${evidence.sourceLabel} · ${evidence.asOfLabel} · ${evidence.matchDetail} · ${evidence.sourceUrl}`),
+      ...(zipBaseline.matchNotes ?? []),
+      'Applied to purchase price; this is a conservative area baseline, not an official assessor quote.'
+    ].join('\n') : null,
+    paidAnnualTax: paidTax?.annualAmount ?? null,
+    paidTaxYear: paidTax?.year ?? null,
+    estimatedAnnualTax,
     insuranceRate: localOrGlobal(house, globals, 'insuranceRate', 'insuranceRate') / 100,
     hoa: house.hoa ?? 0,
     closingRate: localOrGlobal(house, globals, 'closingCostRate', 'closingCostRate') / 100,
     additionalCash: local?.additionalCashInvestment ?? 0,
     arv: typeof local?.arv === 'number' && local.arv > 0 ? local.arv : null,
-    rehab: typeof local?.rehabBudget === 'number' && local.rehabBudget > 0 ? local.rehabBudget : null,
+    rehab: typeof local?.rehabBudget === 'number' && local.rehabBudget >= 0 ? local.rehabBudget : null,
     holdMonths: Math.max(1, localOrGlobal(house, globals, 'holdMonths', 'holdMonths')),
     units: Math.max(groupsTotal, 1),
     downPayment,
@@ -377,6 +436,7 @@ const inputsFor = (house: House, globals: GlobalParameters): PropertyInputs => {
     maintenanceRate: localOrGlobal(house, globals, 'maintenanceRate', 'maintenanceRate') / 100,
     capExRate: localOrGlobal(house, globals, 'capExRate', 'capExRate') / 100,
     managementRate: localOrGlobal(house, globals, 'managementRate', 'managementRate') / 100,
+    pmiRate: localOrGlobal(house, globals, 'pmiRate', 'pmiRate') / 100,
     sellingRate: localOrGlobal(house, globals, 'sellingCostRate', 'sellingCostRate') / 100,
     maoRate: localOrGlobal(house, globals, 'maoRulePercent', 'maoRulePercent') / 100,
     refiLtv: localOrGlobal(house, globals, 'refiLtv', 'refiLtv') / 100,
@@ -390,31 +450,39 @@ const inputsFor = (house: House, globals: GlobalParameters): PropertyInputs => {
 
 const strategyLabel = (mode: ModeId) => mode === 'rental' ? 'Rental' : mode === 'flip' ? 'Flip' : 'BRRRR';
 
-// Shared property facts, rows 9-13. Everything else lives inside a strategy block.
+// Shared property facts. Everything else lives inside a strategy block.
 const FACTS = {
   price: '$C$9',
-  tax: '$C$10',
-  insurance: '$C$11',
-  hoa: '$C$12',
-  units: '$C$13'
+  tax: '$C$14',
+  insurance: '$C$15',
+  hoa: '$C$16',
+  units: '$C$17'
 };
 
 const FACTS_PRICE_ROW = 9;
 
-const RENTAL_INPUT_ROWS = 10;
+const RENTAL_INPUT_ROWS = 11;
 const RENTAL_OUTPUT_ROWS = 9;
 const FLIP_INPUT_ROWS = 9;
 const FLIP_OUTPUT_ROWS = 12;
 const BRRRR_INPUT_ROWS = 17;
 const BRRRR_OUTPUT_ROWS = 16;
+const UNIT_MIX_FIRST_ROW = 10;
+const UNIT_MIX_MIN_ROWS = 12;
+const UNIT_MIX_EXTRA_ROWS = 5;
 
-type ReportSheet = WorkSheet & { '!missingInputs'?: number[] };
+type ReportSheet = WorkSheet & {
+  '!missingInputs'?: number[];
+  '!allowZeroInputs'?: number[];
+  '!unitMix'?: { startRow: number; endRow: number };
+  '!taxBaselineNote'?: string;
+};
 
 const requiredReady = (mode: ModeId, inputs: PropertyInputs) => {
-  if (inputs.price <= 0) return false;
+  if (inputs.price <= 0 || inputs.annualTax === null || inputs.annualTax < 0) return false;
   if (mode === 'rental') return inputs.grossRent > 0;
-  if (mode === 'flip') return Boolean(inputs.arv && inputs.rehab);
-  return inputs.grossRent > 0 && Boolean(inputs.arv && inputs.rehab);
+  if (mode === 'flip') return Boolean(inputs.arv) && inputs.rehab !== null;
+  return inputs.grossRent > 0 && Boolean(inputs.arv) && inputs.rehab !== null;
 };
 
 const makeSheetName = (house: House, used: Set<string>) => {
@@ -440,8 +508,11 @@ const makeSheetName = (house: House, used: Set<string>) => {
 const blockHeight = (inputRows: number, outputRows: number, trailing = 0) =>
   1 + Math.max(inputRows, outputRows) + trailing + 1;
 
+const unitMixEndRow = (inputs: PropertyInputs) =>
+  UNIT_MIX_FIRST_ROW - 1 + Math.max(UNIT_MIX_MIN_ROWS, inputs.unitRows.length + UNIT_MIX_EXTRA_ROWS);
+
 const layoutFor = (inputs: PropertyInputs, house: House): PropertyLayout => {
-  const unitEnd = 9 + Math.max(5, inputs.unitRows.length);
+  const unitEnd = unitMixEndRow(inputs);
   const comparisonSection = unitEnd + 4;
   const comparisonHeader = comparisonSection + 1;
   const rentalComparison = comparisonSection + 2;
@@ -476,11 +547,40 @@ const writeInputRow = (
   row: number,
   label: string,
   value: ReportValue,
-  numberFormat?: string
+  numberFormat?: string,
+  valueStyle: object = styles.input
 ) => {
   setMerged(ws, utils, row, 1, row, 2, label, styles.label);
-  setMerged(ws, utils, row, 3, row, 4, value, styles.input, numberFormat);
+  setMerged(ws, utils, row, 3, row, 4, value, valueStyle, numberFormat);
 };
+
+const unitMixHasEntriesExpression = (inputs: PropertyInputs) => {
+  const end = unitMixEndRow(inputs);
+  return `SUMPRODUCT(--((($F$${UNIT_MIX_FIRST_ROW}:$F$${end}<>"")+($G$${UNIT_MIX_FIRST_ROW}:$G$${end}<>"")+($H$${UNIT_MIX_FIRST_ROW}:$H$${end}<>"")+($I$${UNIT_MIX_FIRST_ROW}:$I$${end}<>"")+($J$${UNIT_MIX_FIRST_ROW}:$J$${end}<>""))>0))>0`;
+};
+
+const unitMixIncompleteExpression = (inputs: PropertyInputs) => {
+  const end = unitMixEndRow(inputs);
+  const first = UNIT_MIX_FIRST_ROW;
+  return `SUMPRODUCT(--((($F$${first}:$F$${end}<>"")+($G$${first}:$G$${end}<>"")+($H$${first}:$H$${end}<>"")+($I$${first}:$I$${end}<>"")+($J$${first}:$J$${end}<>""))>0),--((($F$${first}:$F$${end}="")+NOT(ISNUMBER($G$${first}:$G$${end}))+($G$${first}:$G$${end}<=0)+NOT(ISNUMBER($H$${first}:$H$${end}))+($H$${first}:$H$${end}<0)+NOT(ISNUMBER($I$${first}:$I$${end}))+($I$${first}:$I$${end}<0)+NOT(ISNUMBER($J$${first}:$J$${end}))+($J$${first}:$J$${end}<=0))>0))>0`;
+};
+
+const unitMixMissingRentExpression = (inputs: PropertyInputs) => {
+  const end = unitMixEndRow(inputs);
+  const first = UNIT_MIX_FIRST_ROW;
+  return `SUMPRODUCT(--((($F$${first}:$F$${end}<>"")+($G$${first}:$G$${end}<>"")+($H$${first}:$H$${end}<>"")+($I$${first}:$I$${end}<>"")+($J$${first}:$J$${end}<>""))>0),--((NOT(ISNUMBER($J$${first}:$J$${end}))+($J$${first}:$J$${end}<=0))>0))>0`;
+};
+
+const unitMixRentFormula = (inputs: PropertyInputs) => {
+  const end = unitMixEndRow(inputs);
+  return formula(`=IF(${unitMixIncompleteExpression(inputs)},"",SUMPRODUCT($G$${UNIT_MIX_FIRST_ROW}:$G$${end},$J$${UNIT_MIX_FIRST_ROW}:$J$${end}))`, MONEY);
+};
+
+const unitMixStatusFormula = (inputs: PropertyInputs) => formula(
+  `=IF(NOT(${unitMixHasEntriesExpression(inputs)}),"ENTER UNIT TYPES",IF(${unitMixMissingRentExpression(inputs)},"ENTER MONTHLY RENT",IF(${unitMixIncompleteExpression(inputs)},"FIX UNIT TYPES","READY")))`,
+  undefined,
+  'string'
+);
 
 const writeOutputRow = (
   ws: WorkSheet,
@@ -502,7 +602,7 @@ const writeRental = (
 ) => {
   section(ws, utils, start, 1, 10, 'Rental Analysis');
   const inputRows: Array<[string, ReportValue, string?]> = [
-    ['Gross rent / month', inputs.grossRent, MONEY],
+    ['Gross rent / month', unitMixRentFormula(inputs), MONEY],
     ['Down payment', inputs.downPayment, MONEY],
     ['Interest rate', inputs.interestRate, PERCENT],
     ['Loan term', 30, '0 "years"'],
@@ -511,24 +611,26 @@ const writeRental = (
     ['Vacancy', inputs.vacancyRate, PERCENT],
     ['Management', inputs.managementRate, PERCENT],
     ['Maintenance', inputs.maintenanceRate, PERCENT],
-    ['CapEx reserve', inputs.capExRate, PERCENT]
+    ['CapEx reserve', inputs.capExRate, PERCENT],
+    ['PMI rate', inputs.pmiRate, PERCENT]
   ];
   inputRows.forEach(([label, value, format], index) =>
-    writeInputRow(ws, utils, start + 1 + index, label, value, format));
+    writeInputRow(ws, utils, start + 1 + index, label, value, format,
+      index === 0 ? styles.linked : styles.input));
   const c = (offset: number) => `C${start + offset}`;
   const i = (offset: number) => `I${start + offset}`;
-  const required = `OR(${FACTS.price}<=0,${c(1)}<=0)`;
+  const required = `OR(${FACTS.price}<=0,${FACTS.tax}="",${c(1)}<=0)`;
   writeOutputRow(ws, utils, start + 1, 'Cash required', formula(`=IF(${required},"",${c(2)}+${FACTS.price}*${c(5)}+${c(6)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 2, 'Loan amount', formula(`=IF(${required},"",MAX(${FACTS.price}-${c(2)},0))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 3, 'Monthly P&I', formula(`=IF(${i(2)}="","",IF(${i(2)}=0,0,IF(${c(3)}=0,${i(2)}/${c(4)}/12,-PMT(${c(3)}/12,${c(4)}*12,${i(2)}))))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 4, 'Effective income / month', formula(`=IF(${required},"",${c(1)}*(1-${c(7)}))`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 5, 'NOI / month', formula(`=IF(${i(4)}="","",${i(4)}-${FACTS.tax}/12-${FACTS.price}*${FACTS.insurance}/12-${FACTS.hoa}-${c(1)}*${c(9)}-${i(4)}*${c(8)})`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 6, 'Cash flow / month', formula(`=IF(${i(5)}="","",${i(5)}-${c(1)}*${c(10)}-${i(3)})`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 5, 'NOI / month', formula(`=IF(${i(4)}="","",${i(4)}-${FACTS.tax}/12-${FACTS.price}*${FACTS.insurance}/12-${FACTS.hoa}-${c(1)}*${c(9)}-${c(1)}*${c(10)}-${i(4)}*${c(8)})`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 6, 'Cash flow / month', formula(`=IF(${i(5)}="","",${i(5)}-${i(3)}-IF(${c(2)}<${FACTS.price}*20%,${i(2)}*${c(11)}/12,0))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 7, 'Cap rate', formula(`=IFERROR(${i(5)}*12/${FACTS.price},"")`, PERCENT), PERCENT);
   writeOutputRow(ws, utils, start + 8, 'Cash-on-cash', formula(`=IFERROR(${i(6)}*12/${i(1)},"")`, PERCENT), PERCENT);
   writeOutputRow(ws, utils, start + 9, 'DSCR', formula(`=IF(N(${i(3)})>0,${i(5)}/${i(3)},"")`, MULTIPLE), MULTIPLE);
   setMerged(ws, utils, start + RENTAL_INPUT_ROWS + 1, 1, start + RENTAL_INPUT_ROWS + 1, 10,
-    'NOI excludes CapEx and financing; monthly cash flow includes the CapEx reserve.', styles.note);
+    'NOI includes the CapEx reserve. Cash flow also includes financing and PMI below 20% down.', styles.note);
 };
 
 const writeFlip = (
@@ -553,7 +655,7 @@ const writeFlip = (
     writeInputRow(ws, utils, start + 1 + index, label, value, format));
   const c = (offset: number) => `C${start + offset}`;
   const i = (offset: number) => `I${start + offset}`;
-  const required = `OR(${FACTS.price}<=0,${c(1)}<=0,${c(2)}<=0)`;
+  const required = `OR(${FACTS.price}<=0,${FACTS.tax}="",${c(1)}<=0,${c(2)}="")`;
   writeOutputRow(ws, utils, start + 1, 'Acquisition loan', formula(`=IF(${required},"",MAX(${FACTS.price}-${c(3)},0))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 2, 'Monthly interest', formula(`=IF(${i(1)}="","",${i(1)}*${c(4)}/12)`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 3, 'Monthly holding cost', formula(`=IF(${i(2)}="","",${i(2)}+${FACTS.tax}/12+${FACTS.price}*${FACTS.insurance}/12+${FACTS.hoa})`, MONEY), MONEY);
@@ -576,7 +678,7 @@ const writeBrrrr = (
 ) => {
   section(ws, utils, start, 1, 10, 'BRRRR Analysis');
   const inputRows: Array<[string, ReportValue, string?]> = [
-    ['Stabilized rent / month', inputs.grossRent, MONEY],
+    ['Stabilized rent / month', unitMixRentFormula(inputs), MONEY],
     ['ARV / stabilized value', inputs.arv, MONEY],
     ['Rehab budget', inputs.rehab, MONEY],
     ['Acquisition down payment', inputs.downPayment, MONEY],
@@ -595,23 +697,24 @@ const writeBrrrr = (
     ['CapEx reserve', inputs.capExRate, PERCENT]
   ];
   inputRows.forEach(([label, value, format], index) =>
-    writeInputRow(ws, utils, start + 1 + index, label, value, format));
+    writeInputRow(ws, utils, start + 1 + index, label, value, format,
+      index === 0 ? styles.linked : styles.input));
   const c = (offset: number) => `C${start + offset}`;
   const i = (offset: number) => `I${start + offset}`;
-  const required = `OR(${FACTS.price}<=0,${c(1)}<=0,${c(2)}<=0,${c(3)}<=0)`;
+  const required = `OR(${FACTS.price}<=0,${FACTS.tax}="",${c(1)}<=0,${c(2)}<=0,${c(3)}="")`;
   writeOutputRow(ws, utils, start + 1, 'Original loan', formula(`=IF(${required},"",MAX(${FACTS.price}-${c(4)},0))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 2, 'Monthly acquisition interest', formula(`=IF(${i(1)}="","",${i(1)}*${c(5)}/12)`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 3, 'Monthly holding cost', formula(`=IF(${i(2)}="","",${i(2)}+${FACTS.tax}/12+${FACTS.price}*${FACTS.insurance}/12+${FACTS.hoa})`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 4, 'Holding costs', formula(`=IF(${i(3)}="","",${i(3)}*${c(6)})`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 4, 'Holding costs', formula(`=IF(${i(3)}="","",${i(3)}*(${c(6)}+${c(7)}))`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 5, 'Phase A cash invested', formula(`=IF(${required},"",${c(4)}+${c(3)}+${FACTS.price}*${c(8)}+${i(4)}+${c(9)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 6, 'Refinance loan', formula(`=IF(${c(2)}<=0,"",${c(2)}*${c(10)})`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 7, 'Original loan payoff', formula(`=IF(${i(1)}="","",IF(${c(5)}=0,MAX(${i(1)}-${i(1)}/360*(${c(6)}+${c(7)}),0),-FV(${c(5)}/12,${c(6)}+${c(7)},-PMT(${c(5)}/12,360,${i(1)}),${i(1)})))`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 7, 'Original loan payoff', formula(`=IF(${i(1)}="","",${i(1)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 8, 'Refinance costs', formula(`=IF(${i(6)}="","",${i(6)}*${c(13)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 9, 'Cash returned', formula(`=IF(${i(6)}="","",${i(6)}-${i(7)}-${i(8)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 10, 'Cash left in deal', formula(`=IF(${i(5)}="","",${i(5)}-${i(9)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 11, 'Post-refi P&I', formula(`=IF(${i(6)}="","",IF(${c(11)}=0,${i(6)}/${c(12)}/12,-PMT(${c(11)}/12,${c(12)}*12,${i(6)})))`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 12, 'Post-refi NOI / month', formula(`=IF(${required},"",${c(1)}*(1-${c(14)})-${FACTS.tax}/12-${c(2)}*${FACTS.insurance}/12-${FACTS.hoa}-${c(1)}*${c(16)}-${c(1)}*(1-${c(14)})*${c(15)})`, MONEY), MONEY);
-  writeOutputRow(ws, utils, start + 13, 'Post-refi cash flow / month', formula(`=IF(${i(12)}="","",${i(12)}-${c(1)}*${c(17)}-${i(11)})`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 12, 'Post-refi NOI / month', formula(`=IF(${required},"",${c(1)}*(1-${c(14)})-IF($C$10="Paid history",${FACTS.tax}/12,${c(2)}*$C$11/12)-${c(2)}*${FACTS.insurance}/12-${FACTS.hoa}-${c(1)}*${c(16)}-${c(1)}*${c(17)}-${c(1)}*(1-${c(14)})*${c(15)})`, MONEY), MONEY);
+  writeOutputRow(ws, utils, start + 13, 'Post-refi cash flow / month', formula(`=IF(${i(12)}="","",${i(12)}-${i(11)})`, MONEY), MONEY);
   writeOutputRow(ws, utils, start + 14, 'Return on cash left', formula(`=IF(OR(${i(10)}="",${i(10)}<=0),"",${i(13)}*12/${i(10)})`, PERCENT), PERCENT);
   writeOutputRow(ws, utils, start + 15, 'Refinance DSCR', formula(`=IF(N(${i(11)})>0,${i(12)}/${i(11)},"")`, MULTIPLE), MULTIPLE);
   writeOutputRow(ws, utils, start + 16, 'Equity captured', formula(`=IF(${required},"",${c(2)}-(${FACTS.price}+${c(3)}))`, MONEY), MONEY);
@@ -640,7 +743,7 @@ const writePropertySheet = (
   const arvRow = inputs.selectedMode === 'flip' ? layout.flipStart + 1 : layout.brrrrStart + 2;
   const cards: Array<[number, string, ReportValue, string | undefined, boolean, boolean]> = [
     [1, 'Purchase price', formula('=$C$9', MONEY), MONEY, true, inputs.price > 0],
-    [3, 'Units', formula('=$C$13', COUNT), COUNT, true, inputs.units > 0],
+    [3, 'Units', formula('=$C$17', COUNT), COUNT, true, inputs.units > 0],
     [5, 'Gross rent / month', inputs.selectedMode === 'flip' ? '—'
       : formula(`=IF($C$${rentRow}<=0,"—",$C$${rentRow})`, MONEY), MONEY, inputs.selectedMode !== 'flip', inputs.grossRent > 0],
     [7, 'ARV / stabilized value', inputs.selectedMode === 'rental' ? '—'
@@ -655,26 +758,44 @@ const writePropertySheet = (
   }
 
   section(ws, utils, 8, 1, 5, 'Property Facts');
-  section(ws, utils, 8, 6, 10, 'Unit Mix');
+  section(ws, utils, 8, 6, 10, 'Unit Types · edit blue cells; use blank rows to add');
   writeInputRow(ws, utils, 9, 'Purchase price', inputs.price, MONEY);
-  writeInputRow(ws, utils, 10, 'Property tax / year', inputs.annualTax, MONEY);
-  writeInputRow(ws, utils, 11, 'Insurance rate', inputs.insuranceRate, PERCENT);
-  writeInputRow(ws, utils, 12, 'HOA / month', inputs.hoa, MONEY);
-  writeInputRow(ws, utils, 13, 'Units', inputs.units, COUNT);
+  writeInputRow(ws, utils, 10, 'Tax basis', inputs.taxBasis);
+  writeInputRow(ws, utils, 11, inputs.taxRateLabel, inputs.taxRate, PERCENT);
+  writeInputRow(ws, utils, 12, 'Est. post-sale tax / year', inputs.estimatedAnnualTax, MONEY, styles.linked);
+  writeInputRow(ws, utils, 13,
+    inputs.paidTaxYear ? `Paid tax (${inputs.paidTaxYear}) / year` : 'Paid tax / year',
+    inputs.paidAnnualTax, MONEY, styles.linked);
+  writeInputRow(ws, utils, 14, 'Property tax used / year', formula(
+    '=IF(C10="Paid history",IF(C13="","",C13),IF(OR(C10="Underwriting estimate",C10="Manual rate"),IF(C11="","",C9*C11),""))',
+    MONEY), MONEY, styles.output);
+  writeInputRow(ws, utils, 15, 'Insurance rate', inputs.insuranceRate, PERCENT);
+  writeInputRow(ws, utils, 16, 'HOA / month', inputs.hoa, MONEY);
+  const unitEnd = unitMixEndRow(inputs);
+  writeInputRow(ws, utils, 17, 'Units', formula(
+    `=SUM($G$${UNIT_MIX_FIRST_ROW}:$G$${unitEnd})`, COUNT), COUNT, styles.output);
 
-  ['Unit / Group', 'Count', 'Beds', 'Baths', 'Market Rent'].forEach((label, index) =>
+  ['Unit Type', 'Count', 'Beds', 'Baths', 'Rent / Unit'].forEach((label, index) =>
     put(ws, utils, 9, 6 + index, label, styles.header));
   inputs.unitRows.forEach((unit, index) => {
-    const row = 10 + index;
+    const row = UNIT_MIX_FIRST_ROW + index;
     [unit.label, unit.quantity, unit.beds, unit.baths, unit.monthlyRent].forEach((value, columnIndex) =>
-      put(ws, utils, row, 6 + columnIndex, value, styles.body, columnIndex === 4 ? MONEY : undefined));
+      put(ws, utils, row, 6 + columnIndex, value, styles.input,
+        columnIndex === 1 ? COUNT : columnIndex === 2 || columnIndex === 3 ? '0.0'
+          : columnIndex === 4 ? MONEY : undefined));
   });
-  const unitEnd = 9 + Math.max(5, inputs.unitRows.length);
-  styleRange(ws, utils, 10, 6, unitEnd, 10, styles.body);
+  styleRange(ws, utils, UNIT_MIX_FIRST_ROW, 6, unitEnd, 6, styles.input);
+  styleRange(ws, utils, UNIT_MIX_FIRST_ROW, 7, unitEnd, 7, styles.input, COUNT);
+  styleRange(ws, utils, UNIT_MIX_FIRST_ROW, 8, unitEnd, 9, styles.input, '0.0');
+  styleRange(ws, utils, UNIT_MIX_FIRST_ROW, 10, unitEnd, 10, styles.input, MONEY);
+  const unitStatusRow = unitEnd + 1;
+  setMerged(ws, utils, unitStatusRow, 6, unitStatusRow, 8, 'Unit schedule status', styles.cardLabel);
+  setMerged(ws, utils, unitStatusRow, 9, unitStatusRow, 10,
+    unitMixStatusFormula(inputs), styles.output);
   const unitTotalRow = unitEnd + 2;
-  setMerged(ws, utils, unitTotalRow, 6, unitTotalRow, 8, 'Market rent from unit mix', styles.cardLabel);
+  setMerged(ws, utils, unitTotalRow, 6, unitTotalRow, 8, 'Gross rent / month', styles.cardLabel);
   setMerged(ws, utils, unitTotalRow, 9, unitTotalRow, 10,
-    formula(`=SUMPRODUCT(G10:G${unitEnd},J10:J${unitEnd})`, MONEY), styles.output, MONEY);
+    unitMixRentFormula(inputs), styles.output, MONEY);
 
   section(ws, utils, layout.comparisonSection, 1, 10, 'Strategy Comparison');
   const comparisonHeaders = ['Strategy', 'Status', 'Cash Required', '', 'Monthly Cash Flow', '', 'Cash Returned / Profit', ''];
@@ -684,9 +805,9 @@ const writePropertySheet = (
   merge(ws, layout.comparisonHeader, 7, layout.comparisonHeader, 8);
   setMerged(ws, utils, layout.comparisonHeader, 9, layout.comparisonHeader, 10, 'Return', styles.header);
 
-  const rentalStatus = formula(`=IF(OR(${FACTS.price}<=0,$C$${layout.rentalStart + 1}<=0),"MISSING INPUTS","READY")`, undefined, 'string');
-  const flipStatus = formula(`=IF(OR(${FACTS.price}<=0,$C$${layout.flipStart + 1}<=0,$C$${layout.flipStart + 2}<=0),"MISSING INPUTS","READY")`, undefined, 'string');
-  const brrrrStatus = formula(`=IF(OR(${FACTS.price}<=0,$C$${layout.brrrrStart + 1}<=0,$C$${layout.brrrrStart + 2}<=0,$C$${layout.brrrrStart + 3}<=0),"MISSING INPUTS","READY")`, undefined, 'string');
+  const rentalStatus = formula(`=IF(OR(${FACTS.price}<=0,${FACTS.tax}="",$C$${layout.rentalStart + 1}<=0),"MISSING INPUTS","READY")`, undefined, 'string');
+  const flipStatus = formula(`=IF(OR(${FACTS.price}<=0,${FACTS.tax}="",$C$${layout.flipStart + 1}<=0,$C$${layout.flipStart + 2}=""),"MISSING INPUTS","READY")`, undefined, 'string');
+  const brrrrStatus = formula(`=IF(OR(${FACTS.price}<=0,${FACTS.tax}="",$C$${layout.brrrrStart + 1}<=0,$C$${layout.brrrrStart + 2}<=0,$C$${layout.brrrrStart + 3}=""),"MISSING INPUTS","READY")`, undefined, 'string');
   const comparisonRows: Array<[number, string, FormulaValue, string, string | null, string | null, string]> = [
     [layout.rentalComparison, 'Rental', rentalStatus, `I${layout.rentalStart + 1}`, `I${layout.rentalStart + 6}`, null, `I${layout.rentalStart + 8}`],
     [layout.flipComparison, 'Flip', flipStatus, `I${layout.flipStart + 8}`, null, `I${layout.flipStart + 9}`, `I${layout.flipStart + 10}`],
@@ -706,12 +827,19 @@ const writePropertySheet = (
   writeBrrrr(ws, utils, layout.brrrrStart, inputs);
 
   ws['!missingInputs'] = [
-    FACTS_PRICE_ROW, 10, 11, 13, // price, tax, insurance, units; HOA may legitimately be 0
+    FACTS_PRICE_ROW, 14, 15, 17, // price, tax used, insurance, units; HOA may legitimately be 0
     layout.rentalStart + 1, layout.rentalStart + 4,
     layout.flipStart + 1, layout.flipStart + 2, layout.flipStart + 5,
     layout.brrrrStart + 1, layout.brrrrStart + 2, layout.brrrrStart + 3,
     layout.brrrrStart + 6, layout.brrrrStart + 10, layout.brrrrStart + 12
   ];
+  ws['!allowZeroInputs'] = [
+    14,
+    layout.flipStart + 2,
+    layout.brrrrStart + 3
+  ];
+  ws['!unitMix'] = { startRow: UNIT_MIX_FIRST_ROW, endRow: unitEnd };
+  if (inputs.taxBaselineNote) ws['!taxBaselineNote'] = inputs.taxBaselineNote;
 
   section(ws, utils, layout.compsStart, 1, 5, 'Rent Comps');
   section(ws, utils, layout.compsStart, 6, 10, 'Sale Comps');
@@ -747,18 +875,17 @@ const writePropertySheet = (
   styleRange(ws, utils, layout.compsStart + 2, 1, layout.compsStart + 1 + compRows, 10, styles.body);
 
   section(ws, utils, layout.checksStart, 1, 10, 'Checks');
-  const configuredUnits = inputs.unitRows.reduce((sum, unit) => sum + unit.quantity, 0);
   const checks = [
     ['Rental inputs', formula(`=B${layout.rentalComparison}`, undefined, 'string')],
     ['Flip inputs', formula(`=B${layout.flipComparison}`, undefined, 'string')],
     ['BRRRR inputs', formula(`=B${layout.brrrrComparison}`, undefined, 'string')],
-    ['Unit count', formula(`=IF(${FACTS.units}=${configuredUnits},"OK","REVIEW")`, undefined, 'string')]
+    ['Unit schedule', unitMixStatusFormula(inputs)]
   ] as const;
   checks.forEach(([label, result], index) => {
     const row = layout.checksStart + 1 + index;
     setMerged(ws, utils, row, 1, row, 8, label, styles.label);
     setMerged(ws, utils, row, 9, row, 10, result,
-      label === 'Unit count' ? inputs.units === configuredUnits ? styles.ready : styles.missing
+      label === 'Unit schedule' ? inputs.grossRent > 0 ? styles.ready : styles.missing
         : requiredReady(index === 0 ? 'rental' : index === 1 ? 'flip' : 'brrrr', inputs) ? styles.ready : styles.missing);
   });
 
@@ -788,9 +915,11 @@ const writePortfolio = (utils: XlsxUtils, reports: PropertyReport[]): WorkSheet 
     put(ws, utils, row, 2, selected, styles.label);
     put(ws, utils, row, 3, formula(`=${sheetRef}!I2`, undefined, 'string'), requiredReady(inputs.selectedMode, inputs) ? styles.ready : styles.missing);
     put(ws, utils, row, 4, formula(`=${sheetRef}!C9`, MONEY), styles.linked, MONEY);
-    put(ws, utils, row, 5, formula(`=${sheetRef}!C13`, COUNT), styles.linked, COUNT);
+    put(ws, utils, row, 5, formula(`=${sheetRef}!C17`, COUNT), styles.linked, COUNT);
     put(ws, utils, row, 6, metric, styles.body);
-    put(ws, utils, row, 7, formula(`=${sheetRef}!${resultAddress}`, MONEY), styles.linked, MONEY);
+    put(ws, utils, row, 7,
+      formula(`=IF(${sheetRef}!I2="READY",${sheetRef}!${resultAddress},"")`, MONEY),
+      styles.linked, MONEY);
     put(ws, utils, row, 8, { text: sheetName, target: `#${sheetRef}!A1`, tooltip: `Open ${sheetName}` }, styles.link);
     put(ws, utils, row, 9, safeLink(`Open ${house.source ?? 'listing'} ↗`, house.url, 'Open original listing'), styles.link);
   });
@@ -859,12 +988,13 @@ const writeComps = (utils: XlsxUtils, reports: PropertyReport[]): WorkSheet => {
 export function buildAnalysisReportXlsx(
   utils: XlsxUtils,
   houses: House[],
-  globals: GlobalParameters
+  globals: GlobalParameters,
+  taxBaselines: PropertyTaxBaselines = new Map()
 ): WorkBook {
   const workbook = utils.book_new();
   const usedNames = new Set<string>(['portfolio', 'comps']);
   const reports: PropertyReport[] = houses.map((house) => {
-    const inputs = inputsFor(house, globals);
+    const inputs = inputsFor(house, globals, taxBaselines);
     return {
       house,
       sheetName: makeSheetName(house, usedNames),
@@ -961,14 +1091,21 @@ const excelJsStyle = (model: ModelStyle | undefined): Partial<ExcelJS.Style> => 
 const modelRange = (utils: XlsxUtils, mergeRange: NonNullable<WorkSheet['!merges']>[number]) =>
   `${utils.encode_cell(mergeRange.s)}:${utils.encode_cell(mergeRange.e)}`;
 
-const addMissingInputFormatting = (worksheet: ExcelJS.Worksheet, rows: number[]) => {
+const addMissingInputFormatting = (
+  worksheet: ExcelJS.Worksheet,
+  rows: number[],
+  allowZeroRows: number[] = []
+) => {
+  const allowZero = new Set(allowZeroRows);
   rows.forEach((row, index) => {
     worksheet.addConditionalFormatting({
       ref: `C${row}:D${row}`,
       rules: [{
         type: 'expression',
         priority: index + 1,
-        formulae: [`OR($C$${row}="",$C$${row}<=0)`],
+        formulae: [allowZero.has(row)
+          ? `$C$${row}=""`
+          : `OR($C$${row}="",$C$${row}<=0)`],
         style: {
           fill: {
             type: 'pattern',
@@ -980,6 +1117,80 @@ const addMissingInputFormatting = (worksheet: ExcelJS.Worksheet, rows: number[])
         }
       }]
     });
+  });
+};
+
+const addUnitMixControls = (
+  worksheet: ExcelJS.Worksheet,
+  unitMix: NonNullable<ReportSheet['!unitMix']>
+) => {
+  const { startRow, endRow } = unitMix;
+  for (let row = startRow; row <= endRow; row += 1) {
+    worksheet.getCell(`G${row}`).dataValidation = {
+      type: 'whole', operator: 'greaterThan', allowBlank: true, formulae: [0],
+      showErrorMessage: true, errorTitle: 'Enter a unit count',
+      error: 'Count must be a whole number greater than zero.'
+    };
+    worksheet.getCell(`H${row}`).dataValidation = {
+      type: 'whole', operator: 'greaterThanOrEqual', allowBlank: true, formulae: [0],
+      showErrorMessage: true, errorTitle: 'Enter bedrooms',
+      error: 'Bedrooms must be a whole number of zero or more.'
+    };
+    worksheet.getCell(`I${row}`).dataValidation = {
+      type: 'decimal', operator: 'greaterThanOrEqual', allowBlank: true, formulae: [0],
+      showErrorMessage: true, errorTitle: 'Enter bathrooms',
+      error: 'Bathrooms must be zero or more.'
+    };
+    worksheet.getCell(`J${row}`).dataValidation = {
+      type: 'decimal', operator: 'greaterThan', allowBlank: true, formulae: [0],
+      showErrorMessage: true, errorTitle: 'Enter monthly rent',
+      error: 'Monthly rent must be greater than zero.'
+    };
+  }
+
+  worksheet.addConditionalFormatting({
+    ref: `F${startRow}:J${endRow}`,
+    rules: [{
+      type: 'expression',
+      priority: 1,
+      formulae: [
+        `AND(COUNTA($F${startRow}:$J${startRow})>0,OR($F${startRow}="",NOT(ISNUMBER($G${startRow})),$G${startRow}<=0,NOT(ISNUMBER($H${startRow})),$H${startRow}<0,NOT(ISNUMBER($I${startRow})),$I${startRow}<0,NOT(ISNUMBER($J${startRow})),$J${startRow}<=0))`
+      ],
+      style: {
+        fill: {
+          type: 'pattern', pattern: 'solid',
+          fgColor: { argb: `FF${COLORS.redFill}` },
+          bgColor: { argb: `FF${COLORS.redFill}` }
+        },
+        font: { bold: true, color: { argb: `FF${COLORS.red}` } }
+      }
+    }]
+  });
+
+  const statusRow = endRow + 1;
+  worksheet.addConditionalFormatting({
+    ref: `I${statusRow}:J${statusRow}`,
+    rules: [{
+      type: 'expression', priority: 2, formulae: [`$I${statusRow}<>"READY"`],
+      style: {
+        fill: {
+          type: 'pattern', pattern: 'solid',
+          fgColor: { argb: `FF${COLORS.redFill}` },
+          bgColor: { argb: `FF${COLORS.redFill}` }
+        },
+        font: { bold: true, color: { argb: `FF${COLORS.red}` } }
+      }
+    }, {
+      type: 'expression', priority: 3, formulae: [`$I${statusRow}="READY"`],
+      style: {
+        fill: {
+          type: 'pattern', pattern: 'solid',
+          fgColor: { argb: `FF${COLORS.greenFill}` },
+          bgColor: { argb: `FF${COLORS.greenFill}` }
+        },
+        font: { bold: true, color: { argb: `FF${COLORS.green}` } }
+      }
+    }]
   });
 };
 
@@ -1038,7 +1249,18 @@ export function buildAnalysisReportExcelJs(
     });
     const autoFilter = source['!autofilter'];
     if (autoFilter?.ref) worksheet.autoFilter = autoFilter.ref;
-    if (source['!missingInputs']?.length) addMissingInputFormatting(worksheet, source['!missingInputs']);
+    if (sheetName !== 'Portfolio' && sheetName !== 'Comps') {
+      worksheet.getCell('C10').dataValidation = {
+        type: 'list',
+        allowBlank: false,
+        formulae: ['"Underwriting estimate,Manual rate,Paid history"']
+      };
+      if (source['!taxBaselineNote']) worksheet.getCell('C11').note = source['!taxBaselineNote'];
+    }
+    if (source['!missingInputs']?.length) {
+      addMissingInputFormatting(worksheet, source['!missingInputs'], source['!allowZeroInputs']);
+    }
+    if (source['!unitMix']) addUnitMixControls(worksheet, source['!unitMix']);
     // Lock everything except blue input cells; no password, so users can unprotect from the Review tab.
     (worksheet as unknown as Record<string, unknown>).sheetProtection = {
       sheet: true,
