@@ -138,6 +138,9 @@ export default function RentRangeControl({
         step={inputStep}
         value={selected}
         aria-label={resolvedAriaLabel}
+        aria-valuetext={hasSelectedValue
+          ? `$${selected.toLocaleString()}${valueKind === 'rent' ? ' per month' : ''}`
+          : valueKind === 'sale' ? 'Set ARV' : 'Set rent'}
         className="pointer-events-none absolute inset-x-0 top-[25px] z-40 h-5 w-full cursor-pointer appearance-none bg-transparent
           [&::-webkit-slider-runnable-track]:h-1 [&::-webkit-slider-runnable-track]:bg-transparent
           [&::-webkit-slider-thumb]:pointer-events-auto [&::-webkit-slider-thumb]:relative [&::-webkit-slider-thumb]:z-40 [&::-webkit-slider-thumb]:mt-[-6px]
