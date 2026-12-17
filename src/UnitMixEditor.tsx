@@ -104,6 +104,7 @@ export default function UnitMixEditor({
       : `${validation.baths.actual} of ${validation.baths.expected} bathrooms`
   ].join(' · ');
   const totalsMatch = validation.beds.matches && validation.baths.matches;
+  const totalUnits = groups.reduce((total, group) => total + group.quantity, 0);
 
   return (
     <div className="space-y-3" data-testid="unit-mix-editor">
@@ -222,6 +223,9 @@ export default function UnitMixEditor({
         ))}
       </div>
 
+      <p className="text-xs font-medium text-gray-700 dark:text-gray-200" data-testid="total-units">
+        Total units: {Number.isFinite(totalUnits) ? totalUnits : '—'}
+      </p>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
           type="button"
