@@ -1,6 +1,7 @@
 import { useId, useState } from 'react';
 import { compListingLinks } from '../../public/scripts/comp-dedupe.js';
 import { averageRent } from '../rent-values';
+import { displayPrice } from '../format';
 import type { Comp } from '../types';
 
 export type CompSearchSource = 'redfin' | 'zillow' | 'homes';
@@ -54,7 +55,7 @@ export function CompSummary({ comps, onPick, onRemove, defaultStatistic = 'media
           <svg aria-hidden="true" className={`h-3 w-3 shrink-0 transition-transform ${expanded ? 'rotate-90' : ''}`} viewBox="0 0 20 20" fill="currentColor">
             <path fillRule="evenodd" d="M7.21 4.23a.75.75 0 0 1 1.06-.02l5.25 5a.75.75 0 0 1 0 1.08l-5.25 5a.75.75 0 1 1-1.04-1.08L11.91 9.75 7.23 5.29a.75.75 0 0 1-.02-1.06Z" clipRule="evenodd" />
           </svg>
-          <span>{comps.length} comp{comps.length === 1 ? '' : 's'} · {defaultStatistic} ${suggested.toLocaleString()}</span>
+          <span>{comps.length} comp{comps.length === 1 ? '' : 's'} · {defaultStatistic} ${suggested.toLocaleString()}{amounts.length >= 2 && <> · {displayPrice(amounts[0])} to {displayPrice(amounts[amounts.length - 1])}</>}</span>
         </button>
         <button type="button" className="shrink-0 text-blue-600 hover:underline dark:text-blue-400" onClick={() => onPick(suggested)}>
           Use {defaultStatistic}
