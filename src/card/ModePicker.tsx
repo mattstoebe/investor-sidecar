@@ -47,6 +47,7 @@ export default function ModePicker({ house, globalParams, overrides, onPick }: {
       <button
         type="button"
         data-testid="mode-chip"
+        aria-label={`${MODES[resolved.value].label} — ${resolved.overridden ? 'Chosen for this house' : 'Inherited from global defaults'}`}
         aria-expanded={open}
         className="flex items-center gap-1.5 rounded-full border border-gray-300 px-2 py-0.5 text-xs text-gray-700 hover:bg-gray-100 dark:border-gray-600 dark:text-gray-300 dark:hover:bg-gray-700"
         onClick={() => setOpen(!open)}
